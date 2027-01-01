@@ -1169,6 +1169,24 @@ the request**, over the local bus, and its user answers it:
   before its answer ended counts nothing, as no usage came back
   ([#457](https://github.com/reka18/telchar-code/issues/457)).
 
+  A check the provider's own safety filter refused is blocked too, with
+  `Not run · a safety check separate from auto mode refused its check
+  because of earlier conversation content · it isn't about the action
+  itself` and the line saying why. It doesn't count toward the 3 and 20
+  blocks; 3 such refusals in a row pause auto mode on their own, and
+  the next call asks the sender as after 3 blocks in a row
+  ([permissions](permissions.md#auto-mode),
+  [#487](https://github.com/reka18/telchar-code/issues/487)).
+
+  **Each call the classifier allows gets a line too,** so the log says
+  who allowed it: the tool, the classifier's model and the call as the
+  check was shown it, redacted and cut as above, such as `shell allowed
+  by auto mode · judge/small · "$ cargo publish --dry-run"`. A call that
+  your rules or the fast path allow (reads, and edits inside the
+  project) gets none, as the classifier wasn't asked. Terminal sessions
+  show nothing for it
+  ([#471](https://github.com/reka18/telchar-code/issues/471)).
+
   **Its reply to the request it serves isn't checked**
   ([D113, amended](decisions/d113.md#amendment-2026-12-22-a-relayed-turns-own-reply-isnt-classified)).
   Telchar sends each request's sender the turn's final text itself,

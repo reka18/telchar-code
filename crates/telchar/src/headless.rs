@@ -290,6 +290,11 @@ impl Sink for Quiet {
             log(line);
         }
     }
+    /// A call the classifier allowed gets a line of its own (#471), so
+    /// the log says who allowed it; rules and the fast path log nothing.
+    fn auto_allowed(&mut self, line: &str) {
+        log(line);
+    }
 }
 
 /// The log's lines for auto mode's notice `n`: its text, then why a

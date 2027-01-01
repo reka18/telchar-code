@@ -1136,6 +1136,150 @@ async fn an_auto_mode_agents_log_says_why_a_check_had_no_answer() {
     assert!(!layout.workspace().join("blocked.txt").exists());
 }
 
+/// #471 and #487: an auto mode agent's log gets one line for the call its
+/// classifier allowed, naming the classifier's model and the call,
+/// secret-shaped text redacted; nothing for the read the fast path
+/// allowed. A check the provider's safety filter refused is blocked, its
+/// notice and why logged, and the model is told it isn't about the
+/// action.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_auto_mode_agents_log_shows_allowed_calls_and_filtered_checks() {
+    let e = Env::new();
+    let root = e.data.join("telchar/agents");
+    let token = format!("ghp_{}", "q".repeat(36));
+    let allowed_cmd = format!("touch allowed.txt && echo {token}");
+    let m = Model::start(
+        Script::new()
+            .titled("Worker")
+            .always(
+                "allow",
+                M::system(CLASSIFIER).and(M::last("touch allowed.txt")),
+                Reply::text(r#"{"decision":"allow"}"#),
+            )
+            .always(
+                "filter",
+                M::system(CLASSIFIER).and(M::last("touch filtered.txt")),
+                Reply::status(
+                    400,
+                    r#"{"error": {"message": "The response was filtered due to the prompt triggering content management policy.", "param": "prompt", "code": "content_filter", "status": 400}}"#,
+                ),
+            )
+            .always(
+                "read",
+                M::tools().and(M::prompt("Touch them")).and(M::step(0)),
+                Reply::call("read", json!({"path": "notes.txt"})),
+            )
+            .always(
+                "touch",
+                M::tools().and(M::prompt("Touch them")).and(M::step(1)),
+                Reply::call(
+                    "shell",
+                    json!({"command": allowed_cmd, "description": "Touch"}),
+                ),
+            )
+            .always(
+                "touch-filtered",
+                M::tools().and(M::prompt("Touch them")).and(M::step(2)),
+                Reply::call(
+                    "shell",
+                    json!({"command": "touch filtered.txt", "description": "Touch"}),
+                ),
+            )
+            .always(
+                "done",
+                M::tools().and(M::prompt("Touch them")).and(M::step(3)),
+                Reply::text("Done."),
+            ),
+    )
+    .await;
+    e.config(
+        &m.url,
+        json!({
+            "providers": {
+                "fake": {
+                    "protocol": "openai-chat",
+                    "settings": {"baseURL": m.url, "apiKey": "test-key"},
+                    "models": {"m": {"limit": {"context": 100000}}}
+                }
+            },
+            "autoMode": {"model": "fake/m"}
+        }),
+    );
+    let text = std::fs::read_to_string(e.config_dir.join("telchar.json")).unwrap();
+    let user = UserSetup::from_config_text(&text, &e.config_dir, vec![e.home.clone()]);
+    let mut a = Answers::new("worker");
+    a.provider = Some("fake".into());
+    a.model = Some("m".into());
+    a.path = Some(std::env::var("PATH").unwrap_or_default());
+    a.asks = agents::Asks::AutoMode;
+    let layout = agents::save(&root, &a, Mode::New, &user).unwrap();
+    std::fs::write(layout.workspace().join("notes.txt"), "notes").unwrap();
+    let auth = telchar::core::home::auth_file(&layout.home());
+    telchar::core::auth::set_in(&auth, "fake", "test-key").unwrap();
+
+    let child = e.command(&["__agent", "worker"]).spawn().unwrap();
+    let pid = child.id().unwrap() as i32;
+    let fg = member(&e, "ses_fg", Some(SessionKind::Interactive)).await;
+    let start = Instant::now();
+    while !fg
+        .peers()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .any(|p| p.name == "worker")
+    {
+        assert!(start.elapsed() < T, "the agent never joined the bus");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let r = ask(&fg, "Touch them").await;
+    unsafe { kill(pid, 15) };
+    let out = crate::harness::finish(child).await;
+    assert_eq!(r, "Done.", "{}", out.both());
+    assert!(layout.workspace().join("allowed.txt").exists());
+    assert!(!layout.workspace().join("filtered.txt").exists());
+    // Each check asked once: a refusal isn't asked again.
+    assert_eq!(m.by("allow").len(), 1, "{}", out.both());
+    assert_eq!(m.by("filter").len(), 1, "{}", out.both());
+
+    let allowed: Vec<&str> = out
+        .stderr
+        .lines()
+        .filter(|l| l.contains("allowed by auto mode"))
+        .collect();
+    assert_eq!(allowed.len(), 1, "{}", out.both());
+    let line = allowed[0];
+    assert!(
+        line.starts_with(
+            "telchar: shell allowed by auto mode · fake/m · \"$ touch allowed.txt && echo "
+        ),
+        "{line}"
+    );
+    assert!(!line.contains(&token), "{line}");
+    assert!(line.contains("[redacted:secret]"), "{line}");
+    assert!(!out.stderr.contains(&token), "{}", out.both());
+    assert!(!out.stderr.contains("test-key"), "{}", out.both());
+
+    assert!(
+        out.stderr
+            .contains(telchar::core::auto_mode::REFUSED_NOTICE),
+        "{}",
+        out.both()
+    );
+    assert!(
+        out.stderr.contains(&format!(
+            "Why auto mode's check had no usable answer: {}",
+            telchar::core::auto_mode::REFUSED_WHY
+        )),
+        "{}",
+        out.both()
+    );
+    let told = crate::model::results(m.by("done").last().unwrap()).join("\n");
+    assert!(
+        told.contains(telchar::core::auto_mode::REFUSED_MODEL),
+        "{told}"
+    );
+}
+
 /// D113 (#273): an auto mode agent on a provider that can't classify, its
 /// classifier on another provider it was signed in to by the wizard (the
 /// sign-in saved in its own auth store under that provider, as the

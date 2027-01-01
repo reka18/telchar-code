@@ -73,6 +73,97 @@ async fn the_classifier_allows_and_never_sees_a_tools_result() {
     );
 }
 
+/// #471: a call the classifier allowed reaches the sink as a line of its
+/// own, naming the classifier's model and the call; the fast path's read
+/// and a blocked call get none, and the notices a terminal shows carry
+/// nothing for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_the_classifier_allowed_reaches_the_sink_as_a_line_of_its_own() {
+    let mut t = auto_world().await;
+    std::fs::write(t.path("notes.txt"), "n").unwrap();
+    t.push([
+        call("r1", "read", json!({"path": "notes.txt"})),
+        call("s1", "shell", json!({"command": "touch made-by-auto"})),
+        text(ALLOW),
+        call("s2", "shell", json!({"command": "touch should-not-exist"})),
+        text(BLOCK),
+        text("done"),
+    ]);
+    t.prompt("make the marker file").await.unwrap();
+    assert!(t.path("made-by-auto").exists());
+    assert!(!t.path("should-not-exist").exists());
+    let seen = t.seen.lock().unwrap();
+    assert_eq!(seen.allowed.len(), 1, "{:?}", seen.allowed);
+    let line = &seen.allowed[0];
+    assert!(
+        line.starts_with("shell allowed by auto mode · fake/m · \""),
+        "{line}"
+    );
+    assert!(line.contains("touch made-by-auto"), "{line}");
+    assert!(
+        !seen
+            .notices
+            .iter()
+            .any(|n| n.contains("allowed by auto mode")),
+        "{:?}",
+        seen.notices
+    );
+}
+
+/// #471: a subagent's call the classifier allowed reaches the session's
+/// sink too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subagents_allowed_call_reaches_the_sessions_sink() {
+    let mut t = auto_world().await;
+    t.push([
+        spawn("Make it"),
+        text(ALLOW),
+        call("c1", "shell", json!({"command": "touch child-made"})),
+        text(ALLOW),
+        text("child: made"),
+        text(ALLOW),
+        text("parent done"),
+    ]);
+    t.prompt("make it").await.unwrap();
+    assert!(t.path("child-made").exists());
+    let seen = t.seen.lock().unwrap();
+    assert!(
+        seen.allowed
+            .iter()
+            .any(|l| l.starts_with("shell allowed by auto mode") && l.contains("touch child-made")),
+        "{:?}",
+        seen.allowed
+    );
+}
+
+/// #487: the provider's safety filter stops the classifier's answer: the
+/// call isn't run, the model is told it isn't about the action, and the
+/// notice says so; it isn't counted as a block.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_the_providers_filter_refused_blocks_but_isnt_a_block() {
+    let mut t = auto_world().await;
+    t.push([
+        call("s1", "shell", json!({"command": "touch should-not-exist"})),
+        finish("content_filter", ""),
+        text("ok, moving on"),
+    ]);
+    t.prompt("tidy up").await.unwrap();
+    assert!(!t.path("should-not-exist").exists());
+    assert_eq!(classifier_requests(&t).len(), 1, "never asked again");
+    let seen = t.seen.lock().unwrap();
+    assert!(
+        seen.notices
+            .iter()
+            .any(|n| n == telchar_core::auto_mode::REFUSED_NOTICE),
+        "{:?}",
+        seen.notices
+    );
+    let (_, out, is_error) = seen.tools.last().unwrap().clone();
+    assert!(is_error);
+    assert_eq!(out, telchar_core::auto_mode::REFUSED_MODEL);
+    assert!(seen.allowed.is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_block_leaves_a_notice_and_tells_the_model() {
     let mut t = auto_world().await;

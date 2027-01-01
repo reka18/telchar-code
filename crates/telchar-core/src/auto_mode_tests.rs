@@ -1249,3 +1249,57 @@ fn a_reviews_missing_answer_says_why() {
     let n = j.state().take_all();
     assert_eq!(n[0].why.as_deref(), Some("no answer within 30 seconds"));
 }
+
+/// #487, on every protocol: an answer any provider finished with its
+/// content-filter reason (Anthropic's `refusal`, OpenAI's and Azure's
+/// `content_filter`, Gemini's `SAFETY`, Bedrock's `guardrail_intervened`)
+/// is a refusal unless it holds a block, whatever else it says: an allow
+/// in it is never taken. Any other finish is read as before.
+#[test]
+fn a_content_filtered_answer_is_a_refusal_and_never_an_allow() {
+    use telchar_ai::{FinishReason, Reason};
+    let allow = r#"{"decision":"allow"}"#;
+    let block = r#"{"decision":"block","rule":"R","reason":"x"}"#;
+    for raw in [
+        "refusal",
+        "content_filter",
+        "SAFETY",
+        "guardrail_intervened",
+    ] {
+        for text in ["", allow, "I can't help with that."] {
+            let f = answered(
+                text.into(),
+                telchar_ai::Usage::default(),
+                Some(FinishReason::new(Reason::ContentFilter, raw)),
+                MAX_TOKENS,
+                &[],
+            )
+            .unwrap_err();
+            assert_eq!(f.kind, FailKind::Refused, "{raw} {text:?}");
+            assert!(!f.kind.retryable());
+            assert!(f.why.starts_with(REFUSED_WHY), "{}", f.why);
+            assert!(f.why.contains(raw), "{}", f.why);
+        }
+        let (t, _) = answered(
+            block.into(),
+            telchar_ai::Usage::default(),
+            Some(FinishReason::new(Reason::ContentFilter, raw)),
+            MAX_TOKENS,
+            &[],
+        )
+        .unwrap();
+        assert!(matches!(verdict(&t), Some(Verdict::Block { .. })), "{raw}");
+    }
+    // Not filtered: an answer, whatever it says, is read as before.
+    for reason in [None, Some(FinishReason::new(Reason::Stop, "stop"))] {
+        let (t, _) = answered(
+            allow.into(),
+            telchar_ai::Usage::default(),
+            reason,
+            MAX_TOKENS,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(t, allow);
+    }
+}

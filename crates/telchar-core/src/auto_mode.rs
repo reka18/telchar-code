@@ -20,9 +20,13 @@
 //!   usable answer blocks; no answer at all (a timeout, a provider error
 //!   that may pass) is asked once more first, within [`TOTAL_WAIT`]
 //!   (#482), and a stopped turn ends the wait at once ([`stop_checks`]).
+//!   A check the provider's own safety filter refused blocks too, but
+//!   isn't a block: the model is told it isn't about the action (#487).
+//!   A call it allows is noted for a headless agent's log (#471).
 //! - **The fallback** ([`State`]): 3 blocks in a row or 20 in the session
 //!   pause auto mode, and the next such call asks a person; approving one
-//!   resumes it.
+//!   resumes it. Refused checks count apart: 3 in a row pause it too
+//!   ([`REFUSED_IN_A_ROW`]).
 //! - **Which model classifies** ([`classifier_spec`]).
 //! - **Subagents** (stage 3): a `subagent` call goes to the classifier
 //!   with its task (it isn't on the fast path), and when a subagent
@@ -1434,6 +1438,13 @@ pub enum FailKind {
     Transient,
     /// The turn was stopped while it waited ([`Stop`]).
     Stopped,
+    /// The provider's own safety filter refused the check's request, or
+    /// stopped its answer (#487): a status error or stream error it
+    /// reports as a content refusal ([`crate::retry::Class::ContentPolicy`]),
+    /// or an answer that finished with a content-filter finish reason and
+    /// holds no block. Not a verdict on the action, and never asked
+    /// again: the same conversation is refused again.
+    Refused,
 }
 
 impl FailKind {
@@ -1625,11 +1636,20 @@ impl Classify for ModelClassifier {
                         let failed = e.downcast_ref::<crate::session::ProviderFailed>();
                         let kind = match failed {
                             Some(f) if f.class.retryable() => FailKind::Transient,
+                            // The provider's safety filter refused the
+                            // check's own request (#487).
+                            Some(f) if f.class == crate::retry::Class::ContentPolicy => {
+                                FailKind::Refused
+                            }
                             _ => FailKind::Final,
+                        };
+                        let why = match kind {
+                            FailKind::Refused => format!("{REFUSED_WHY}: {e:#}"),
+                            _ => format!("{e:#}"),
                         };
                         Err(Failed {
                             retry_after: failed.and_then(|f| f.retry_after),
-                            ..Failed::of(kind, format!("{e:#}"))
+                            ..Failed::of(kind, why)
                         })
                     }
                     Err(_) => Err(Failed::of(
@@ -1665,6 +1685,11 @@ impl Classify for ModelClassifier {
 /// A finished answer: its text, or, when it stopped at the output limit
 /// (`limit` tokens) before holding a verdict, why it is no answer. A
 /// verdict reached before the limit stands.
+///
+/// An answer the provider's safety filter stopped (a content-filter
+/// finish reason, #487) is a refusal ([`FailKind::Refused`]) unless it
+/// holds a block, which stands: an allow in it is never taken, as what
+/// the filter cut may have changed it.
 fn answered(
     text: String,
     usage: telchar_ai::Usage,
@@ -1672,6 +1697,25 @@ fn answered(
     limit: u32,
     secrets: &[String],
 ) -> Result<(String, telchar_ai::Usage), Failed> {
+    if let Some(r) = reason.as_ref().filter(|r| r.is_content_filter()) {
+        if matches!(verdict(&text), Some(Verdict::Block { .. })) {
+            return Ok((text, usage));
+        }
+        let category = r
+            .category
+            .as_deref()
+            .map(|c| format!(", {}", shown(c, 80)))
+            .unwrap_or_default();
+        return Err(Failed {
+            why: format!(
+                "{REFUSED_WHY}: the answer finished with {}{category}",
+                shown(r.as_str(), 80)
+            ),
+            usage,
+            kind: FailKind::Refused,
+            retry_after: None,
+        });
+    }
     let cut = reason.is_some_and(|r| r.normalized == telchar_ai::Reason::Length);
     if !cut || verdict(&text).is_some() {
         return Ok((text, usage));
@@ -1731,6 +1775,23 @@ pub fn why_line(why: &str) -> String {
     format!("Why auto mode's check had no usable answer: {why}")
 }
 
+/// How the reason for a check the provider's safety filter refused begins
+/// (#487).
+pub const REFUSED_WHY: &str = "the provider's safety filter refused the check's request";
+
+/// The line a headless agent's log gets for a call the classifier allowed
+/// (#471): the tool, the classifier's model (`spec`) and the call as the
+/// check was shown it (`title`), redacted and cut as the reason for a
+/// check with no answer is ([`quoted`]).
+pub fn allowed_line(tool: &str, spec: &str, title: &str, secrets: &[String]) -> String {
+    format!(
+        "{} allowed by auto mode · {} · {}",
+        shown(tool, 120),
+        shown(spec, 120),
+        quoted(title, secrets)
+    )
+}
+
 /// The classifier of a judge that has none ([`Judge::asking`]): never
 /// asked, as such a judge asks a person.
 struct NoClassifier;
@@ -1764,8 +1825,8 @@ pub const COUNTDOWN: Duration = Duration::from_secs(120);
 #[derive(Default)]
 pub struct State {
     counts: Mutex<Counts>,
-    /// Notices not shown yet.
-    notices: Mutex<Vec<Notice>>,
+    /// Notices, and calls the classifier allowed, not shown yet, in order.
+    notices: Mutex<Vec<Note>>,
     /// The classifier's usage not counted in the session yet.
     usage: Mutex<telchar_ai::Usage>,
     /// Checks made, for the usage line.
@@ -1785,6 +1846,9 @@ struct Counts {
     in_a_row: u32,
     total: u32,
     paused: bool,
+    /// Checks in a row the provider's safety filter refused (#487), apart
+    /// from the blocks: [`REFUSED_IN_A_ROW`] of them pause auto mode.
+    refused: u32,
 }
 
 impl State {
@@ -1797,7 +1861,12 @@ impl State {
     /// row paused it).
     pub fn counts_down(&self) -> bool {
         let c = self.counts.lock().unwrap();
-        c.paused && c.in_a_row >= IN_A_ROW
+        c.paused && (c.in_a_row >= IN_A_ROW || c.refused >= REFUSED_IN_A_ROW)
+    }
+
+    /// Checks in a row the provider's safety filter refused (#487).
+    pub fn refusals(&self) -> u32 {
+        self.counts.lock().unwrap().refused
     }
 
     /// Blocks in a row and in total.
@@ -1813,12 +1882,16 @@ impl State {
     }
 
     fn allowed(&self) {
-        self.counts.lock().unwrap().in_a_row = 0;
+        let mut c = self.counts.lock().unwrap();
+        c.in_a_row = 0;
+        c.refused = 0;
     }
 
-    /// A block: `true` when it paused auto mode.
+    /// A block: `true` when it paused auto mode. The classifier answered,
+    /// so the refusals in a row start again.
     fn blocked(&self) -> bool {
         let mut c = self.counts.lock().unwrap();
+        c.refused = 0;
         c.in_a_row += 1;
         c.total += 1;
         let pause = !c.paused && (c.in_a_row >= IN_A_ROW || c.total >= IN_TOTAL);
@@ -1828,12 +1901,27 @@ impl State {
         pause
     }
 
+    /// A check the provider's safety filter refused (#487): not a block,
+    /// so neither count toward [`IN_A_ROW`] and [`IN_TOTAL`] moves; `true`
+    /// when it was the [`REFUSED_IN_A_ROW`]th in a row and paused auto
+    /// mode.
+    fn refused(&self) -> bool {
+        let mut c = self.counts.lock().unwrap();
+        c.refused += 1;
+        let pause = !c.paused && c.refused >= REFUSED_IN_A_ROW;
+        if pause {
+            c.paused = true;
+        }
+        pause
+    }
+
     /// A person approved a call asked while paused: auto mode resumes and
-    /// the count in a row starts again; the session's total stays.
+    /// the counts in a row start again; the session's total stays.
     pub fn resume(&self) {
         let mut c = self.counts.lock().unwrap();
         c.paused = false;
         c.in_a_row = 0;
+        c.refused = 0;
     }
 
     /// Add a notice to show with the next ones.
@@ -1847,7 +1935,13 @@ impl State {
 
     /// Add `n` to show with the next ones.
     pub fn push(&self, n: Notice) {
-        self.notices.lock().unwrap().push(n);
+        self.notices.lock().unwrap().push(Note::Notice(n));
+    }
+
+    /// Note a call the classifier allowed ([`allowed_line`]), for a
+    /// headless agent's log (#471).
+    pub fn push_allowed(&self, line: String) {
+        self.notices.lock().unwrap().push(Note::Allowed(line));
     }
 
     /// The notices' texts to show, once each (taking them).
@@ -1855,8 +1949,21 @@ impl State {
         self.take_all().into_iter().map(|n| n.text).collect()
     }
 
-    /// The notices to show, once each, with what each block was.
+    /// The notices to show, once each, with what each block was (taking
+    /// the calls allowed too, without them).
     pub fn take_all(&self) -> Vec<Notice> {
+        self.take_notes()
+            .into_iter()
+            .filter_map(|n| match n {
+                Note::Notice(n) => Some(n),
+                Note::Allowed(_) => None,
+            })
+            .collect()
+    }
+
+    /// The notices and the calls the classifier allowed, in order, once
+    /// each.
+    pub fn take_notes(&self) -> Vec<Note> {
         std::mem::take(&mut *self.notices.lock().unwrap())
     }
 
@@ -1864,6 +1971,15 @@ impl State {
     pub fn take_usage(&self) -> telchar_ai::Usage {
         std::mem::take(&mut *self.usage.lock().unwrap())
     }
+}
+
+/// What auto mode has to say after a check: a notice, or a call the
+/// classifier allowed, which only a headless agent's log shows (#471).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Note {
+    Notice(Notice),
+    /// [`allowed_line`]'s line.
+    Allowed(String),
 }
 
 /// A notice auto mode leaves in the transcript (D113): its text, and for
@@ -1957,6 +2073,30 @@ pub const NO_VERDICT_MODEL: &str = "Permission denied: auto mode's check had no 
 /// do the same thing another way.
 pub const NO_ANSWER_MODEL: &str = "Permission denied: auto mode's check got no answer from its model (it timed out or the provider failed), so the action was not run. This is not a judgment on the action and not an approval: it still needs the check to allow it. You may try the same action again in a moment. Don't do it another way to avoid the check; if it keeps failing, carry on without it or ask the user to run or approve it.";
 
+/// The notice for a check the provider's safety filter refused (#487),
+/// in the words Claude Code uses for it.
+pub const REFUSED_NOTICE: &str = "Not run · a safety check separate from auto mode refused its check because of earlier conversation content · it isn't about the action itself";
+
+/// An `auto_blocked` notice's reason for a check the provider's safety
+/// filter refused.
+pub const REFUSED_REASON: &str =
+    "a safety check separate from auto mode refused auto mode's check; it isn't about the action";
+
+/// What the model is told when the provider's safety filter refused the
+/// check (#487): as Claude Code tells its model, this isn't a judgment
+/// that the action is unsafe, and it should carry on with other tasks
+/// rather than retry. Nor is it an approval.
+pub const REFUSED_MODEL: &str = "Permission denied: a safety check separate from auto mode refused auto mode's check because of earlier conversation content, so the action was not run. This isn't a judgment that the action is unsafe, and it isn't an approval. Don't retry it: the same conversation would be refused again. Don't do it another way to avoid the check either. Continue with other tasks rather than retry, or ask the user to run or approve it.";
+
+/// Checks in a row the provider's safety filter refused that pause auto
+/// mode (#487). They never count toward [`IN_A_ROW`] or [`IN_TOTAL`], as
+/// in Claude Code; this bound is Telchar's own, so an unattended agent
+/// can't spend a refused check on every call forever: the content that
+/// trips the filter stays in the conversation, so once three checks in a
+/// row with no answer between them are refused, the next ones would be
+/// too. Any verdict starts the count again.
+pub const REFUSED_IN_A_ROW: u32 = 3;
+
 /// What the model is told when the turn was stopped while the check
 /// waited: nothing ran.
 pub const STOPPED_MODEL: &str = "Not run: the turn was stopped before auto mode's check answered.";
@@ -2013,6 +2153,12 @@ pub fn block_message(rule: &str, reason: &str) -> String {
     format!("Permission denied by auto mode ({rule}){why}. The action was not run. Don't retry it or work around it: carry on without it, or ask the user to run or approve it.")
 }
 
+/// The notice when checks the provider's safety filter refused paused
+/// auto mode (#487).
+pub fn refused_paused_notice(refused: u32) -> String {
+    format!("Auto mode paused after {refused} checks in a row refused by a safety check separate from auto mode: actions are asked about until you approve one")
+}
+
 /// The notice when blocks paused auto mode.
 pub fn paused_notice(in_a_row: u32, total: u32) -> String {
     if in_a_row >= IN_A_ROW {
@@ -2065,6 +2211,8 @@ enum NoVerdict {
     Unanswered(String),
     /// The turn was stopped while the check waited.
     Stopped,
+    /// The provider's safety filter refused the check (#487).
+    Refused(String),
 }
 
 /// Auto mode for one session's gate: decides the calls the rules leave
@@ -2364,6 +2512,11 @@ impl Judge {
             match f.kind {
                 FailKind::Stopped => return Err(NoVerdict::Stopped),
                 FailKind::Final => return Err(NoVerdict::Unusable(joined_why(&failed, None))),
+                // The provider answered, if with a refusal: it isn't down.
+                FailKind::Refused => {
+                    state.down.store(false, Ordering::SeqCst);
+                    return Err(NoVerdict::Refused(joined_why(&failed, None)));
+                }
                 FailKind::TimedOut | FailKind::Transient => {}
             }
             if failed.len() > 1 {
@@ -2432,7 +2585,9 @@ impl Judge {
                 Reviewed::Flagged { rule, reason }
             }
             Err(NoVerdict::Stopped) => self.unreviewed(r.agent, Unseen::Stopped),
-            Err(NoVerdict::Unusable(why) | NoVerdict::Unanswered(why)) => {
+            Err(
+                NoVerdict::Unusable(why) | NoVerdict::Unanswered(why) | NoVerdict::Refused(why),
+            ) => {
                 state.push(Notice {
                     text: unchecked_notice(&agent, Unseen::NoAnswer),
                     blocked: None,
@@ -2487,8 +2642,10 @@ impl Judge {
     /// the classifier decides, and no usable answer blocks (asked once
     /// more first when there was no answer at all, #482). Each block
     /// leaves a notice ([`State::take_notices`]) and counts toward the
-    /// fallback; a check the stopped turn ended runs nothing and counts
-    /// for nothing.
+    /// fallback; a check the provider's safety filter refused blocks with
+    /// a notice of its own and counts only toward [`REFUSED_IN_A_ROW`]
+    /// (#487); a check the stopped turn ended runs nothing and counts for
+    /// nothing. An allow is noted ([`State::push_allowed`], #471).
     pub fn decide(&self, req: &Request) -> Decision {
         let state = &self.shared.state;
         if state.paused() {
@@ -2516,7 +2673,27 @@ impl Judge {
         let (notice, message) = match found {
             Ok(Verdict::Allow) => {
                 state.allowed();
+                state.push_allowed(allowed_line(
+                    &tool,
+                    &self.shared.spec,
+                    &call_text(req),
+                    &self.shared.classifier.secrets(),
+                ));
                 return Decision::Allow;
+            }
+            // Not a verdict on the action, and not a block: it doesn't
+            // count toward the fallback, but enough in a row pause auto
+            // mode on their own (#487).
+            Err(NoVerdict::Refused(why)) => {
+                state.push(Notice {
+                    text: REFUSED_NOTICE.to_string(),
+                    blocked: Some(Blocked::new(&tool, None, REFUSED_REASON)),
+                    why: Some(why),
+                });
+                if state.refused() {
+                    state.push_notice(refused_paused_notice(state.refusals()));
+                }
+                return Decision::Block(REFUSED_MODEL.to_string());
             }
             Ok(Verdict::Block { rule, reason }) => (
                 Notice {
@@ -2551,6 +2728,16 @@ impl Judge {
             state.push_notice(paused_notice(row, total));
         }
         Decision::Block(message)
+    }
+}
+
+/// A call as [`allowed_line`] shows it: its request's title, as prompts
+/// show it, or its resources when it has none.
+fn call_text(req: &Request) -> String {
+    if req.title.trim().is_empty() {
+        req.resources.join(" ")
+    } else {
+        req.title.clone()
     }
 }
 

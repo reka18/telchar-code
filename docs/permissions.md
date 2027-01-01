@@ -919,8 +919,33 @@ the tags used any other way (a closing tag with no leading opening one
 included) are no answer. Reasoning a server sends in its own field is
 never read as the answer.
 
+**A safety filter refusing the check isn't a block.** When the
+provider's own safety filter refuses the classifier's request because of
+what the conversation holds (an error the provider gives as a content
+refusal, such as `content_filter` or a blocked prompt, or an answer it
+ends with its content-filter reason, on any provider), the call isn't
+run either, and the transcript says `Not run · a safety check separate
+from auto mode refused its check because of earlier conversation content
+· it isn't about the action itself`, with the line saying why after it.
+As in Claude Code, the model is told this isn't a judgment that the
+action is unsafe, and to continue with other tasks rather than retry;
+it's also told it isn't an approval, and not to do the action another
+way. It isn't asked again, and it counts toward neither pause below. It
+never lets the call run: an allow in an answer the filter ended isn't
+taken, while a block in one stands and counts as a block. Only such a
+refusal counts: a block, an answer that isn't the expected JSON and any
+other failure are as above. Since the content that trips the filter
+stays in the conversation, 3 refused checks in a row pause auto mode on
+their own, counting down as after 3 blocks in a row, so an unattended
+session doesn't spend a refused check on every call; any verdict in
+between starts that count again
+([D113, amended](decisions/d113.md#amendment-2026-12-31-a-check-the-providers-safety-filter-refused-isnt-a-block)).
+To go on, approve the call in Build, or start a fresh session without
+the content.
+
 **Too many blocks pause it:** after 3 blocks in a row, or 20 in the
-session (a check with no usable answer counts as a block), auto mode
+session (a check with no usable answer counts as a block; one a safety
+filter refused doesn't, see above), auto mode
 asks you instead, and the status line says `⏸ auto
 mode paused · asking` (phones get `auto_paused`). Approving a call
 resumes it. After 3 in a row the ask counts down: unanswered for two

@@ -210,7 +210,11 @@ For each tool call that Telchar's own gate checks:
    again in a moment, never that it's approved; until a check gets an
    answer, later ones ask once, and the reason says why when a check
    isn't asked again. A throttle waits the provider's `retry-after` when
-   it fits, else isn't asked again. A stopped turn ends the wait at
+   it fits, else isn't asked again. A check the provider's own safety
+   filter refused is blocked with a notice of its own, isn't asked
+   again and isn't counted as a block
+   ([#487](https://github.com/reka18/telchar-code/issues/487),
+   [D113, amended](../decisions/d113.md#amendment-2026-12-31-a-check-the-providers-safety-filter-refused-isnt-a-block)). A stopped turn ends the wait at
    once, and the stop holds for the checks of that turn, its subagents'
    included (no call of it runs on a later verdict), never for work
    that outlives the turn or for the next turn; it counts nothing.
@@ -298,6 +302,9 @@ As Claude Code's, not configurable:
   out the call is blocked and the model carries on.
 - Approving a prompted call resumes auto; the in-a-row count resets.
   The session total doesn't.
+- A check the provider's safety filter refused isn't a block and counts
+  toward neither; 3 of them in a row pause auto on their own, with the
+  same countdown (#487).
 - D100's repeat rule still applies: the same blocked call tried a fourth
   time in a turn ends the turn.
 
