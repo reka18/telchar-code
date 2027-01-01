@@ -6,6 +6,7 @@
 
 use serde_json::{json, Value};
 use telchar_ai::bedrock::{HeaderValue, Message as Frame};
+use telchar_ai::wait;
 use telchar_ai::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -293,36 +294,300 @@ async fn chat_calls_are_never_complete_before_the_finish_reason() {
 }
 
 #[tokio::test]
-async fn chat_calls_are_complete_at_the_finish_reason_before_usage_and_done() {
-    let events = [
-        json!({"choices": [{"delta": {"content": "Reading."}}]}),
-        chat_call(0, "c1", "{\"path\":\"a\"}"),
-        chat_call(1, "c2", "{\"path\":\"b\"}"),
-        json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
-        // The usage chunk and [DONE] never come.
+async fn chat_contradicting_arguments_after_the_finish_reason_fail_the_response() {
+    // A function call whose arguments go on after the finish reason, and a
+    // freeform one whose raw input does: settled at the finish with what
+    // came, the closed fragment would look whole. The response can't be
+    // trusted, and it isn't a broken connection.
+    let cases = [
+        (
+            chat_call(0, "c1", "{\"path\":"),
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": "\"a\"}"}}]}}]}),
+        ),
+        (
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1", "type": "custom", "custom": {"name": "apply_patch", "input": "*** Begin Patch"}}]}}]}),
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "type": "custom", "custom": {"input": "\n*** Delete File: x"}}]}}]}),
+        ),
     ];
-    let f = run(Protocol::OpenaiChat, "text/event-stream", sse(&events)).await;
-    assert!(f.error.breaks_stream());
-    assert_eq!(
-        calls(&f),
-        [
-            ("c1".to_string(), json!({"path": "a"})),
-            ("c2".to_string(), json!({"path": "b"}))
-        ]
-    );
-    assert!(f.progress.kept());
-    // No final usage event came.
-    assert_eq!(f.partial.unwrap().usage, Usage::default());
+    for (call, late) in cases {
+        let events = [
+            call,
+            json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+            late,
+        ];
+        let base = serve("text/event-stream", sse(&events), true).await;
+        let p = Provider {
+            protocol: Protocol::OpenaiChat,
+            base_url: base,
+            api_key: Some("x".into()),
+            ..Default::default()
+        };
+        let s = p.stream(&reqwest::Client::new(), &request()).await.unwrap();
+        let f = assemble(s, |_| {}).await.unwrap_err();
+        assert!(
+            matches!(
+                f.error,
+                Error::Finished {
+                    retryable: false,
+                    ..
+                }
+            ),
+            "{:?}",
+            f.error
+        );
+        assert!(!f.error.breaks_stream());
+    }
+}
+
+// ---- A break after the stop reason: the response finished -----------------
+
+/// A stream that sends `body` and then breaks: dropped, or silent past a
+/// 200ms limit (`stall`).
+async fn after_stop(
+    protocol: Protocol,
+    content_type: &'static str,
+    body: Vec<u8>,
+    stall: bool,
+) -> Response {
+    let base = if stall {
+        serve_open(content_type, body).await
+    } else {
+        serve(content_type, body, false).await
+    };
+    let mut p = Provider {
+        protocol,
+        base_url: base,
+        api_key: Some("x".into()),
+        ..Default::default()
+    };
+    if stall {
+        p.limits = wait::Limits {
+            silence: Some(std::time::Duration::from_millis(200)),
+            ..Default::default()
+        };
+    }
+    let s = p.stream(&reqwest::Client::new(), &request()).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), assemble(s, |_| {}))
+        .await
+        .expect("it ends")
+        .expect("a finished response")
+}
+
+/// A server that sends `body` and then keeps the connection open.
+async fn serve_open(content_type: &'static str, body: Vec<u8>) -> String {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        let Ok((mut s, _)) = l.accept().await else {
+            return;
+        };
+        let mut chunk = vec![0u8; 65536];
+        let _ = s.read(&mut chunk).await;
+        let head = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\n\r\n",
+            body.len() + 4096
+        );
+        let _ = s.write_all(head.as_bytes()).await;
+        let _ = s.write_all(&body).await;
+        let _ = s.flush().await;
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+    });
+    format!("http://{addr}")
+}
+
+fn anth_stopped(reason: &str) -> Vec<u8> {
+    let mut events = vec![
+        anth_start(),
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Said."}}),
+        json!({"type": "content_block_stop", "index": 0}),
+    ];
+    events.extend(anth_tool(1, "t1", "{\"path\":\"a\"}", true));
+    // The stop reason and final usage, then no `message_stop`.
+    events.push(json!({"type": "message_delta", "delta": {"stop_reason": reason}, "usage": {"output_tokens": 9}}));
+    sse(&events)
 }
 
 #[tokio::test]
-async fn chat_calls_cut_off_by_the_length_limit_are_never_kept() {
-    let events = [
-        chat_call(0, "c1", "{\"path\":\"a\"}"),
-        json!({"choices": [{"delta": {}, "finish_reason": "length"}]}),
-    ];
-    let f = run(Protocol::OpenaiChat, "text/event-stream", sse(&events)).await;
-    assert!(calls(&f).is_empty());
+async fn anthropic_a_break_after_the_stop_reason_is_a_finished_response() {
+    for stall in [false, true] {
+        for (raw, want) in [
+            ("refusal", Reason::ContentFilter),
+            ("max_tokens", Reason::Length),
+            ("end_turn", Reason::Stop),
+            ("tool_use", Reason::ToolCalls),
+        ] {
+            let r = after_stop(
+                Protocol::AnthropicMessages,
+                "text/event-stream",
+                anth_stopped(raw),
+                stall,
+            )
+            .await;
+            assert_eq!(r.reason.normalized, want, "{raw} stall={stall}");
+            assert_eq!(
+                r.usage.output, 9,
+                "the final usage came with the stop reason"
+            );
+            assert_eq!(r.usage.input, 3);
+            assert_eq!(r.text(), "Said.");
+            // The calls are there, as on a proper end: a refusal's are
+            // dropped by the session, as always.
+            assert_eq!(r.tool_calls().len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn chat_a_break_after_the_finish_reason_is_a_finished_response() {
+    for stall in [false, true] {
+        for (raw, want, calls) in [
+            ("content_filter", Reason::ContentFilter, 0),
+            ("length", Reason::Length, 0),
+            ("stop", Reason::Stop, 1),
+            ("tool_calls", Reason::ToolCalls, 1),
+        ] {
+            let events = [
+                json!({"choices": [{"delta": {"content": "Said."}}]}),
+                chat_call(0, "c1", "{\"path\":\"a\"}"),
+                json!({"choices": [{"delta": {}, "finish_reason": raw}]}),
+                // The usage chunk and [DONE] never come.
+            ];
+            let r = after_stop(
+                Protocol::OpenaiChat,
+                "text/event-stream",
+                sse(&events),
+                stall,
+            )
+            .await;
+            assert_eq!(r.reason.normalized, want, "{raw} stall={stall}");
+            assert_eq!(r.text(), "Said.");
+            // Cut by the limit or a filter, calls are dropped as on a
+            // proper end; usage that never came is missing.
+            assert_eq!(r.tool_calls().len(), calls, "{raw}");
+            assert_eq!(r.usage, Usage::default());
+        }
+        // A failing finish fails as on a proper end.
+        let events = [json!({"choices": [{"delta": {"content": "x"}, "finish_reason": "error"}]})];
+        let base = if stall {
+            serve_open("text/event-stream", sse(&events)).await
+        } else {
+            serve("text/event-stream", sse(&events), false).await
+        };
+        let mut p = Provider {
+            protocol: Protocol::OpenaiChat,
+            base_url: base,
+            api_key: Some("x".into()),
+            ..Default::default()
+        };
+        p.limits.silence = Some(std::time::Duration::from_millis(200));
+        let s = p.stream(&reqwest::Client::new(), &request()).await.unwrap();
+        let f = tokio::time::timeout(std::time::Duration::from_secs(10), assemble(s, |_| {}))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(f.error, Error::Finished { .. }), "{:?}", f.error);
+    }
+}
+
+#[tokio::test]
+async fn gemini_a_break_after_the_finish_chunk_is_a_finished_response() {
+    for stall in [false, true] {
+        for (raw, want) in [
+            ("SAFETY", Reason::ContentFilter),
+            ("MAX_TOKENS", Reason::Length),
+            ("STOP", Reason::Stop),
+        ] {
+            let events = [
+                gem_part(json!({"text": "Said."})),
+                json!({"candidates": [{"content": {"role": "model", "parts": []}, "finishReason": raw}], "usageMetadata": {"promptTokenCount": 4, "candidatesTokenCount": 2}}),
+            ];
+            let r = after_stop(
+                Protocol::GoogleGemini,
+                "text/event-stream",
+                sse(&events),
+                stall,
+            )
+            .await;
+            assert_eq!(r.reason.normalized, want, "{raw} stall={stall}");
+            assert_eq!(r.usage.output, 2);
+        }
+        let events = [
+            gem_part(json!({"functionCall": {"name": "read", "args": {"path": "a"}}})),
+            json!({"candidates": [{"content": {"role": "model", "parts": []}, "finishReason": "STOP"}]}),
+        ];
+        let r = after_stop(
+            Protocol::GoogleGemini,
+            "text/event-stream",
+            sse(&events),
+            stall,
+        )
+        .await;
+        assert_eq!(r.reason.normalized, Reason::ToolCalls);
+        assert_eq!(r.tool_calls().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn bedrock_a_break_after_message_stop_is_a_finished_response() {
+    for stall in [false, true] {
+        for (raw, want) in [
+            ("guardrail_intervened", Reason::ContentFilter),
+            ("max_tokens", Reason::Length),
+            ("end_turn", Reason::ToolCalls),
+            ("tool_use", Reason::ToolCalls),
+        ] {
+            let mut frames = vec![event("messageStart", json!({"role": "assistant"}))];
+            frames.extend(bedrock_tool(0, "t1", "{\"path\":\"a\"}", true));
+            frames.push(event("messageStop", json!({"stopReason": raw})));
+            // The metadata with the usage never comes.
+            let r = after_stop(
+                Protocol::BedrockConverse,
+                "application/vnd.amazon.eventstream",
+                frames.concat(),
+                stall,
+            )
+            .await;
+            assert_eq!(r.reason.normalized, want, "{raw} stall={stall}");
+            assert_eq!(r.usage, Usage::default());
+        }
+        // A stop that ends the text, no calls, is a plain stop.
+        let frames = [
+            event("messageStart", json!({"role": "assistant"})),
+            event(
+                "contentBlockDelta",
+                json!({"contentBlockIndex": 0, "delta": {"text": "Said."}}),
+            ),
+            event("contentBlockStop", json!({"contentBlockIndex": 0})),
+            event("messageStop", json!({"stopReason": "end_turn"})),
+        ];
+        let r = after_stop(
+            Protocol::BedrockConverse,
+            "application/vnd.amazon.eventstream",
+            frames.concat(),
+            stall,
+        )
+        .await;
+        assert_eq!(r.reason.normalized, Reason::Stop);
+        assert_eq!(r.text(), "Said.");
+    }
+}
+
+#[tokio::test]
+async fn anthropic_a_drop_keeps_the_usage_reported_so_far() {
+    let mut events = vec![anth_start()];
+    events.extend(anth_tool(0, "t1", "{\"path\":\"a\"}", true));
+    let f = run(
+        Protocol::AnthropicMessages,
+        "text/event-stream",
+        sse(&events),
+    )
+    .await;
+    assert_eq!(
+        f.partial.unwrap().usage.input,
+        3,
+        "message_start's input tokens"
+    );
 }
 
 // ---- OpenAI Responses (SSE) ------------------------------------------------
@@ -518,6 +783,11 @@ fn what_breaks_a_stream() {
             message: "Overloaded".into(),
             retryable: true,
         },
+        // Only the typed variant says a finish failed, whatever the words.
+        Error::Provider {
+            message: "upstream stopped with an error".into(),
+            retryable: true,
+        },
     ] {
         assert!(e.breaks_stream(), "{e:?}");
     }
@@ -527,7 +797,7 @@ fn what_breaks_a_stream() {
             message: "invalid request".into(),
             retryable: false,
         },
-        Error::Provider {
+        Error::Finished {
             message: "Gemini stopped with MALFORMED_FUNCTION_CALL".into(),
             retryable: true,
         },

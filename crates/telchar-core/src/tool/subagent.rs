@@ -64,6 +64,11 @@ pub enum State {
 /// limit (D120), outside the model's words.
 pub const STEP_LIMIT_LINE: &str = "Stopped at the step limit. Pass this sessionID to continue.";
 
+/// The first line of the report of a subagent whose response was cut off
+/// (#525): what it said comes back, as Claude Code's does, with this note
+/// and the error.
+pub const CUT_OFF_LINE: &str = "Cut off: the subagent's response broke and it didn't finish its task. What it said before that follows.";
+
 impl State {
     fn as_str(self) -> &'static str {
         match self {

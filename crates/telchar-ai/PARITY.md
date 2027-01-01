@@ -423,6 +423,11 @@ Streams (`lib.rs`, all protocols)
 - Chat Completions: a response's calls, and the end of its text and
   reasoning, go out as its finish reason arrives, before the usage chunk
   and `[DONE]` (#525); `Finish` still comes at the end with the usage.
+- A stream that breaks or ends after its stop reason is a finished
+  response (#525, as Claude Code): Anthropic's `message_delta`, Bedrock's
+  `messageStop`, Gemini's finish chunk and Chat's finish reason. OpenCode's
+  "requires message_stop before completing a streamed message" holds only
+  before `message_delta`. A failing finish reason is `Error::Finished`.
 - Responses: text for a message item that a later item concluded is dropped,
   and a repeated `output_item.added` for a known reasoning or call item is
   ignored.

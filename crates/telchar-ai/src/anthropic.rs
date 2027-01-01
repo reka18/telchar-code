@@ -1207,34 +1207,37 @@ pub fn handle(state: &mut State, event: &str, v: &Value) -> Result<Vec<Event>, E
             }
             state.merge_usage(u);
         }
-        "message_stop" => {
-            // Blocks whose stop never came settle here.
-            for (i, b) in state.blocks.iter_mut().enumerate() {
-                if let Some(b) = b {
-                    out.extend(close_block(b, i)?);
-                }
-            }
-            state.done = true;
-            let raw_usage = state.raw_usage.take().map(Value::Object);
-            let mut usage = state.usage;
-            if let Some(u) = &raw_usage {
-                usage.reasoning = u["output_tokens_details"]["thinking_tokens"]
-                    .as_u64()
-                    .unwrap_or(0);
-                usage.total =
-                    Some(usage.input + usage.cache_read + usage.cache_write + usage.output);
-            }
-            out.push(Event::Finish {
-                reason: state.reason.take().unwrap_or_else(|| Reason::Stop.into()),
-                usage,
-                raw_usage,
-            });
-        }
+        "message_stop" => out.extend(stop(state)?),
         "error" => return Err(failure(v)),
         // An untyped envelope carrying an error is still an error.
         "" if v.get("error").is_some_and(Value::is_object) => return Err(failure(v)),
         _ => {}
     }
+    Ok(out)
+}
+
+/// The message's end: blocks whose stop never came settle, then `Finish`.
+fn stop(state: &mut State) -> Result<Vec<Event>, Error> {
+    let mut out = Vec::new();
+    for (i, b) in state.blocks.iter_mut().enumerate() {
+        if let Some(b) = b {
+            out.extend(close_block(b, i)?);
+        }
+    }
+    state.done = true;
+    let raw_usage = state.raw_usage.take().map(Value::Object);
+    let mut usage = state.usage;
+    if let Some(u) = &raw_usage {
+        usage.reasoning = u["output_tokens_details"]["thinking_tokens"]
+            .as_u64()
+            .unwrap_or(0);
+        usage.total = Some(usage.input + usage.cache_read + usage.cache_write + usage.output);
+    }
+    out.push(Event::Finish {
+        reason: state.reason.take().unwrap_or_else(|| Reason::Stop.into()),
+        usage,
+        raw_usage,
+    });
     Ok(out)
 }
 
@@ -1282,9 +1285,20 @@ impl Decoder for Decode {
     fn end(&mut self) -> Result<Vec<Event>, Error> {
         if self.state.done {
             Ok(vec![])
+        } else if self.stopped() {
+            // Cut off after `message_delta` gave the stop reason: the
+            // message is finished (#525).
+            stop(&mut self.state)
         } else {
             Err(Error::Transport("stream ended before message_stop".into()))
         }
+    }
+    fn stopped(&self) -> bool {
+        !self.state.done && self.state.reason.is_some()
+    }
+    fn usage(&self) -> Option<Usage> {
+        let u = self.state.usage;
+        (u.input + u.output + u.cache_read + u.cache_write > 0).then_some(u)
     }
 }
 

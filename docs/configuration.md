@@ -2171,27 +2171,35 @@ Claude Code handles it itself:
     editor): send `continue` to go on. Where nobody does (`telchar run`,
     a headless agent, an automation's run) and in a subagent, the model is
     asked to continue where it stopped, up to 3 times, before the turn ends
-    with the error. A subagent that still breaks reports what it said,
-    marked incomplete.
+    with the error, though never on the step limit's last step. A subagent
+    that still breaks returns what it said, with a note that it was cut
+    off and didn't finish.
   - Thinking that was cut off is shown but left out of the session (it
     has no signature to send it back with); thinking that finished stays.
   - A response that keeps breaking ends the turn after 3 in a row: the
     fourth one's calls never run.
-- **After the response finished,** a failure changes nothing.
+- **After the response's stop reason came,** a break changes nothing:
+  the response finished, with that reason. A content filter, a length
+  stop or a failing finish behaves as when the stream ends properly, and
+  usage that hadn't come yet is missing. Data after the stop reason that
+  contradicts it (Chat arguments after the finish reason) fails the
+  response: its calls never run, and it isn't sent again.
 
 Which calls count as complete depends on the protocol: on Anthropic
 Messages and Bedrock Converse a call's block stopped; on OpenAI Responses
 (over HTTP or the WebSocket) its output item is done; on Google Gemini a
 function call arrives whole. OpenAI Chat Completions marks no call
 complete before the response's finish reason, so a Chat response that
-breaks earlier keeps no call and is sent again; one that breaks after its
-finish reason (before its usage or `[DONE]`) runs its calls. A failing
-finish reason, such as Gemini's `MALFORMED_FUNCTION_CALL` or Bedrock's
-`malformed_tool_use`, is not a break: the calls before it never run.
+breaks earlier keeps no call and is sent again. The stop reason is
+Anthropic's `message_delta`, Bedrock's `messageStop`, Gemini's finish
+chunk and Chat's finish reason. A failing finish reason, such as Gemini's
+`MALFORMED_FUNCTION_CALL` or Bedrock's `malformed_tool_use`, is not a
+break: the calls before it never run.
 
-A response cut off this way reports no usage when its final usage event
-never came: the step counts no tokens or cost, and the context size is
-estimated until the next response reports one.
+A response cut off this way counts the usage the provider reported before
+the break (Anthropic's input tokens, Gemini's running counts), or none;
+after a stall, none. The context size is estimated until the next
+response reports one.
 
 ### Compatibility overrides
 

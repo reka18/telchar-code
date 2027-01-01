@@ -247,13 +247,17 @@ pub fn classify(e: &Error) -> Class {
         Error::Timeout(_) => Class::Transport,
         // An error a provider reported inside its stream, already judged
         // retryable or not by the protocol; its text refines the class.
-        Error::Provider { message, retryable } => match classify_failure(None, message) {
-            // The text did not decide it: trust the protocol's judgement,
-            // and never retry what it marked non-retryable.
-            Class::Unknown if *retryable => Class::ProviderInternal,
-            Class::Unknown => Class::InvalidRequest,
-            c => c,
-        },
+        // A response that failed at its end is judged as the same words in
+        // the stream would be (#525).
+        Error::Provider { message, retryable } | Error::Finished { message, retryable } => {
+            match classify_failure(None, message) {
+                // The text did not decide it: trust the protocol's judgement,
+                // and never retry what it marked non-retryable.
+                Class::Unknown if *retryable => Class::ProviderInternal,
+                Class::Unknown => Class::InvalidRequest,
+                c => c,
+            }
+        }
     }
 }
 
@@ -529,7 +533,9 @@ pub fn advice(e: &Error, t: &Target) -> Option<String> {
     }
     let (status, body) = match e {
         Error::Status { status, body, .. } => (Some(*status), body.as_str()),
-        Error::Provider { message, .. } => (None, message.as_str()),
+        Error::Provider { message, .. } | Error::Finished { message, .. } => {
+            (None, message.as_str())
+        }
         Error::Decode(body) => (None, body.as_str()),
         _ => return None,
     };

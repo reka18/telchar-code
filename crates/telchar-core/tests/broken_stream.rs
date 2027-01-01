@@ -523,14 +523,106 @@ async fn a_kept_call_still_asks_for_permission() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_cut_off_response_without_usage_counts_nothing_for_it() {
+async fn a_cut_off_response_counts_the_usage_reported_before_the_break() {
     let mut w = world(How::default()).await;
     w.push([
         dropped(&cat(vec![a_read(0, "t1", "a.txt", true)])),
         a_answer("done"),
     ]);
     w.prompt("read a").await.unwrap();
-    assert_eq!(w.s.usage.output, 7, "only the finished response's");
+    // message_start's 3 input tokens, billed though the response broke,
+    // and the finished response's 3 and 7.
+    assert_eq!(w.s.usage.input, 6);
+    assert_eq!(w.s.usage.output, 7);
+}
+
+/// An Anthropic response that gave its stop reason and then broke before
+/// `message_stop`: dropped, or silent past a 400ms limit.
+fn stopped_then(reason: &str, blocks: Vec<Vec<Value>>, stall: bool) -> String {
+    let mut v = vec![start()];
+    for b in blocks {
+        v.extend(b);
+    }
+    v.push(json!({"type": "message_delta", "delta": {"stop_reason": reason}, "usage": {"output_tokens": 5}}));
+    if stall {
+        stalled(&events(&v))
+    } else {
+        dropped(&events(&v))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_break_after_the_stop_reason_is_a_finished_response() {
+    for stall in [false, true] {
+        let how = || How {
+            settings: json!({"chunkTimeout": 400}),
+            ..Default::default()
+        };
+        // A normal stop: the answer, no error, no notice, no continuation.
+        let mut w = world(how()).await;
+        w.s.set_non_interactive(true);
+        w.push([stopped_then(
+            "end_turn",
+            vec![a_text(0, "All of it.", true)],
+            stall,
+        )]);
+        w.prompt("hi").await.unwrap();
+        assert_eq!(w.requests().len(), 1, "stall={stall}");
+        assert!(w.notices().iter().all(|n| !n.contains(INCOMPLETE)));
+        assert_eq!(w.last_reply(), "All of it.");
+        assert_eq!(w.s.usage.output, 5);
+
+        // A tool-call stop: the call runs, with no error.
+        let mut w = world(how()).await;
+        w.push([
+            stopped_then("tool_use", vec![a_read(0, "t1", "a.txt", true)], stall),
+            a_answer("alpha"),
+        ]);
+        w.prompt("read a").await.unwrap();
+        assert_eq!(w.ran(), ["read"]);
+        assert!(w.notices().iter().all(|n| !n.contains(INCOMPLETE)));
+
+        // A refusal: its calls never run, as on a proper end.
+        let mut w = world(how()).await;
+        w.push([stopped_then(
+            "refusal",
+            vec![a_read(0, "t1", "a.txt", true)],
+            stall,
+        )]);
+        let e = w.prompt("read a").await.unwrap_err().to_string();
+        assert!(w.ran().is_empty(), "stall={stall}");
+        assert!(!e.contains(INCOMPLETE), "{e}");
+        assert_eq!(w.requests().len(), 1);
+
+        // A length stop gets the output limit's own continuation.
+        let mut w = world(how()).await;
+        w.push([
+            stopped_then("max_tokens", vec![a_text(0, "Part one", true)], stall),
+            a_answer("part two"),
+        ]);
+        w.prompt("write").await.unwrap();
+        let reqs = w.requests();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[1]
+            .to_string()
+            .contains(telchar_core::runner::CONTINUE_AFTER_OUTPUT_LIMIT));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cut_off_text_is_not_continued_past_the_step_limit() {
+    let mut w = world(How::default()).await;
+    w.s.set_non_interactive(true);
+    // The one step allowed is the last: it answers in text, and isn't
+    // continued when it breaks.
+    w.s.set_max_steps(Some(1));
+    w.push([
+        dropped(&cat(vec![a_text(0, "Summary so f", true)])),
+        a_answer("never asked for"),
+    ]);
+    let e = w.prompt("go").await.unwrap_err().to_string();
+    assert_eq!(w.requests().len(), 1);
+    assert!(e.ends_with(INCOMPLETE), "{e}");
 }
 
 // ---- OpenAI Chat Completions -------------------------------------------------
@@ -574,6 +666,39 @@ async fn chat_calls_before_the_finish_reason_never_run_even_when_they_parse() {
     // Nothing of it was kept or run: sent again, as before.
     assert_eq!(w.requests().len(), 2);
     assert_eq!(w.retries(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_arguments_after_the_finish_reason_never_run() {
+    let mut w = world(How {
+        protocol: "openai-chat",
+        ..Default::default()
+    })
+    .await;
+    let cut = json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1", "type": "function", "function": {"name": "read", "arguments": "{\"path\":"}}]}}]});
+    let late = json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": "\"a.txt\"}"}}]}}]});
+    w.push([
+        whole(&events(&[
+            cut,
+            json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+            late,
+        ])),
+        text("never asked for"),
+    ]);
+    let e = w.prompt("read a").await.unwrap_err().to_string();
+    assert!(w.ran().is_empty());
+    assert_eq!(
+        w.requests().len(),
+        1,
+        "not a broken connection, not retried"
+    );
+    assert!(e.contains("after the finish reason"), "{e}");
+    assert!(!e.contains(INCOMPLETE), "{e}");
+    assert!(w
+        .s
+        .messages
+        .iter()
+        .all(|m| !m.parts.iter().any(|p| matches!(p, Part::ToolCall { .. }))));
 }
 
 // ---- OpenAI Responses --------------------------------------------------------
@@ -686,7 +811,13 @@ async fn a_subagent_that_keeps_breaking_reports_what_it_said_marked_incomplete()
     assert_eq!(w.requests().len(), 6);
     let r = results(&w.s);
     let (_, out, is_error) = r.iter().find(|(id, _, _)| id == "s1").unwrap();
-    assert!(*is_error);
+    // Returned, not failed, as Claude Code's Agent tool returns a
+    // foreground subagent's partial output.
+    assert!(!*is_error, "{out}");
+    assert!(
+        out.contains(telchar_core::tool::subagent::CUT_OFF_LINE),
+        "{out}"
+    );
     assert!(out.contains("Found half"), "{out}");
     assert!(out.contains(INCOMPLETE), "{out}");
     assert_eq!(w.last_reply(), "parent done");

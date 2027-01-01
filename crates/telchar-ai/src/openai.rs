@@ -1182,13 +1182,13 @@ pub fn finish(state: &mut State) -> Result<Vec<Event>, Error> {
     let failed = reason.normalized == Reason::Error;
     match reason.raw.as_deref().filter(|_| failed).unwrap_or("") {
         "network_error" => {
-            return Err(Error::Provider {
+            return Err(Error::Finished {
                 message: "provider reported a network error (finish_reason: network_error)".into(),
                 retryable: true,
             })
         }
         "error" => {
-            return Err(Error::Provider {
+            return Err(Error::Finished {
                 message: "provider reported an error (finish_reason: error)".into(),
                 retryable: false,
             })
@@ -1337,6 +1337,12 @@ impl Decoder for Decode {
     }
     fn end(&mut self) -> Result<Vec<Event>, Error> {
         finish(&mut self.state)
+    }
+    fn stopped(&self) -> bool {
+        self.state.finish.is_some()
+    }
+    fn usage(&self) -> Option<Usage> {
+        self.state.raw_usage.is_some().then_some(self.state.usage)
     }
 }
 

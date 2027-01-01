@@ -224,10 +224,10 @@ async fn a_dropped_stream_is_retried_and_only_the_full_answer_is_kept() {
 }
 
 /// A stream that drops after its finish reason, before its usage and
-/// `[DONE]` (#525): its finished call runs, the turn carries on from its
-/// result, and the request is never sent again.
+/// `[DONE]`, is a finished response (#525, as Claude Code): its calls run,
+/// a text answer stands, and there's no error, retry or continuation.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_call_finished_before_the_stream_dropped_runs_once_and_the_turn_goes_on() {
+async fn a_stream_that_drops_after_its_finish_reason_is_a_finished_response() {
     let e = Env::new();
     e.write("a.txt", "alpha");
     let ask = M::tools().and(M::prompt("read a"));
@@ -235,7 +235,7 @@ async fn a_call_finished_before_the_stream_dropped_runs_once_and_the_turn_goes_o
         Script::new()
             .titled("Read")
             .then(
-                "cut",
+                "calls",
                 ask.clone().and(M::step(0)),
                 Reply::empty()
                     .and_call("read", json!({"path": "a.txt"}))
@@ -244,7 +244,7 @@ async fn a_call_finished_before_the_stream_dropped_runs_once_and_the_turn_goes_o
             .then(
                 "answer",
                 ask.and(M::step(1)).and(M::last("alpha")),
-                Reply::text("a says alpha"),
+                Reply::text("a says alpha").finish_then_drop("stop"),
             ),
     )
     .await;
@@ -253,53 +253,17 @@ async fn a_call_finished_before_the_stream_dropped_runs_once_and_the_turn_goes_o
     out.ok();
     let ev = out.events();
     assert!(events_of(&ev, "retry").is_empty(), "{}", out.both());
-    let notices: Vec<String> = events_of(&ev, "notice")
-        .iter()
-        .map(|n| n["message"].as_str().unwrap_or("").to_string())
-        .collect();
     assert!(
-        notices
-            .iter()
-            .any(|n| n.starts_with("Connection lost mid-response")
-                && n.ends_with("The response above may be incomplete.")),
-        "{notices:?}"
+        events_of(&ev, "notice").iter().all(|n| !n["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("may be incomplete")),
+        "{}",
+        out.both()
     );
     assert_eq!(out.text(), "a says alpha");
-    m.assert_done();
-}
-
-/// `telchar run` is read by nobody as it streams: a response cut off with
-/// text is continued, as Claude Code's `-p` does (#525).
-#[tokio::test(flavor = "multi_thread")]
-async fn telchar_run_continues_a_response_cut_off_with_text() {
-    let e = Env::new();
-    let ask = M::tools().and(M::prompt("hello"));
-    let nudged = M::last(runner::CONTINUE_AFTER_CUT_OFF);
-    let m = Model::start(
-        Script::new()
-            .titled("Hello")
-            .then(
-                "cut",
-                ask.clone().and(nudged.clone().not()),
-                Reply::text("Hi th").finish_then_drop("stop"),
-            )
-            .then("rest", ask.and(nudged), Reply::text("ere.")),
-    )
-    .await;
-    e.config(&m.url, json!({}));
-    let out = e.run(&["run", "--format", "json", "hello"]).await;
-    out.ok();
     let sid = out.done()["session"].as_str().unwrap().to_string();
-    let h = e.history(&sid);
-    let answers: Vec<&Value> = h
-        .iter()
-        .filter(|m| m["role"] == "assistant")
-        .flat_map(|m| parts(m, "text"))
-        .collect();
-    assert_eq!(answers, ["Hi th", "ere."]);
-    assert_eq!(out.text(), "Hi there.");
-    // Stored as the engine's note, which no view shows as the user's.
-    assert_eq!(user_texts(&h), ["hello", runner::CONTINUE_AFTER_CUT_OFF]);
+    assert_eq!(user_texts(&e.history(&sid)), ["read a"], "never continued");
     m.assert_done();
 }
 

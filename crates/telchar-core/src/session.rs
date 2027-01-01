@@ -4713,7 +4713,8 @@ impl Session {
             // Claude Code: its finished calls run and the turn carries on
             // from their results, with the error shown. With text and no
             // calls, the turn ends with the error where a person reads it,
-            // and is continued where nobody does (and in a subagent). A
+            // and is continued where nobody does (and in a subagent), but
+            // never past the step limit's last step. A
             // provider that keeps breaking ends the turn after a few in a
             // row, its calls never run.
             match self.cut_off.take() {
@@ -4722,7 +4723,7 @@ impl Session {
                     let more = cut_offs <= runner::CUT_OFF_CONTINUATIONS;
                     if more && !calls.is_empty() {
                         sink.notice(&notice);
-                    } else if more && said && self.continues_cut_off() {
+                    } else if more && said && !final_step && self.continues_cut_off() {
                         self.push(Message::user(runner::CONTINUE_AFTER_CUT_OFF))?;
                         continue;
                     } else {
@@ -7338,16 +7339,21 @@ impl Session {
             )),
             Ok(()) => Ok(report(&child.id, State::Completed, &label, &body(&answer))),
             // A response that broke part way (#525): what the subagent
-            // said before it, marked incomplete, as Claude Code gives it.
+            // said is returned with a note that it was cut off, as Claude
+            // Code's Agent tool does for a foreground subagent; one that
+            // said nothing fails with the error.
             Err(e)
                 if !answer.is_empty()
                     && format!("{e:#}").contains(telchar_ai::wait::INCOMPLETE) =>
             {
-                Err(report(
+                Ok(report(
                     &child.id,
-                    State::Error,
+                    State::Completed,
                     &label,
-                    &body(&format!("{answer}\n\n{e:#}")),
+                    &body(&format!(
+                        "{}\n\n{answer}\n\n{e:#}",
+                        tool::subagent::CUT_OFF_LINE
+                    )),
                 ))
             }
             Err(e) => Err(report(
