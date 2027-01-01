@@ -12,7 +12,7 @@
 //! instead: it is marked as Telchar's by origin, the heading stored with
 //! it ([`crate::Text::report`]), never told from its text.
 
-use super::tasks::one_line;
+use super::tasks::{ended_status, one_line};
 use crate::{Message, Part};
 use serde_json::Value;
 
@@ -123,10 +123,13 @@ impl Report {
         } else {
             name
         };
-        let how = match self.status.as_str() {
+        // Read as the task table keeps it, so the heading agrees with the
+        // terminal and the phones (#497); the status in the report's text
+        // stays Claude Code's own.
+        let how = match ended_status(&self.status).as_str() {
             "completed" => "finished",
             "failed" => "failed",
-            "killed" | "stopped" => "was stopped",
+            "stopped" => "was stopped",
             _ => "ended",
         };
         format!("{what} \"{name}\" {how}")
@@ -237,6 +240,12 @@ mod tests {
         assert!(r.heading().ends_with("failed"));
         r.status = "stopped".into();
         assert!(r.heading().ends_with("was stopped"));
+        // Killed reads as stopped, as everywhere else (#497); the text
+        // keeps Claude Code's own status.
+        r.status = "killed".into();
+        assert!(r.heading().ends_with("was stopped"));
+        assert!(r.text().contains("<status>killed</status>"));
+        r.status = "stopped".into();
         r.description.clear();
         r.kind = "local_agent".into();
         assert_eq!(r.heading(), "background agent \"a1\" was stopped");

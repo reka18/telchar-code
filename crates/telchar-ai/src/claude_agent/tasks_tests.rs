@@ -63,8 +63,11 @@ fn a_background_agent_holds_the_process_until_it_ends() {
     }
 }
 
+/// #497: a `killed` patch ends it as `stopped`, the status every front
+/// end shows, also when the process ends before Claude Code's
+/// `task_notification` says `stopped`.
 #[test]
-fn killed_by_a_patch_ends_it() {
+fn killed_by_a_patch_ends_it_as_stopped() {
     let mut t = Table::default();
     t.apply(&started("a", "local_agent", true));
     assert_eq!(
@@ -72,7 +75,45 @@ fn killed_by_a_patch_ends_it() {
         Some(Change::Ended("a".into()))
     );
     assert_eq!(t.holding(), 0);
-    assert_eq!(t.get("a").unwrap().status.as_deref(), Some("killed"));
+    assert_eq!(t.get("a").unwrap().status.as_deref(), Some("stopped"));
+    // The process goes before the notification: still stopped.
+    assert!(t.end_all("stopped").is_empty());
+    assert_eq!(t.get("a").unwrap().status.as_deref(), Some("stopped"));
+    // The notification that follows agrees.
+    assert_eq!(t.apply(&notification("a", "stopped")), None);
+    assert_eq!(t.get("a").unwrap().status.as_deref(), Some("stopped"));
+}
+
+/// #497, the negative side: only `killed` becomes `stopped`. A task that
+/// failed stays `failed`, by a patch or a notification, and one reported
+/// killed and then failed ends failed; a notification saying `killed`
+/// reads as stopped too, and so does `end_all` given `killed`.
+#[test]
+fn only_killed_reads_as_stopped() {
+    assert_eq!(ended_status("killed"), "stopped");
+    assert_eq!(ended_status(" killed\n"), "stopped");
+    for s in ["completed", "failed", "stopped", "Killed", "killedx", ""] {
+        assert_eq!(ended_status(s), one_line(s, 20), "{s:?}");
+    }
+    let mut t = Table::default();
+    t.apply(&started("f", "local_agent", true));
+    t.apply(&updated("f", json!({"status": "failed"})));
+    assert_eq!(t.get("f").unwrap().status.as_deref(), Some("failed"));
+    t.apply(&notification("f", "failed"));
+    assert_eq!(t.get("f").unwrap().status.as_deref(), Some("failed"));
+
+    t.apply(&started("kf", "local_agent", true));
+    t.apply(&updated("kf", json!({"status": "killed"})));
+    t.apply(&notification("kf", "failed"));
+    assert_eq!(t.get("kf").unwrap().status.as_deref(), Some("failed"));
+
+    t.apply(&started("n", "local_agent", true));
+    t.apply(&notification("n", "killed"));
+    assert_eq!(t.get("n").unwrap().status.as_deref(), Some("stopped"));
+
+    t.apply(&started("e", "local_agent", true));
+    t.end_all("killed");
+    assert_eq!(t.get("e").unwrap().status.as_deref(), Some("stopped"));
 }
 
 #[test]
@@ -272,7 +313,7 @@ fn ending_everything_ends_every_running_task() {
 /// Bounded property: 20 agents (background and foreground, agents, shells
 /// and workflows) starting, progressing, moving and ending in random order,
 /// over many seeds. The count of holding tasks always equals a plain model
-/// of it, and a task never ends twice.
+/// of it, a task never ends twice, and none is left `killed`.
 #[test]
 fn random_orders_of_events_keep_the_count_exact() {
     let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -343,6 +384,8 @@ fn random_orders_of_events_keep_the_count_exact() {
                 .count();
             assert_eq!(t.holding(), expected);
             assert_eq!(t.agents().len(), expected);
+            // Never `killed` on a row, whatever the order (#497).
+            assert_ne!(t.get(&id).and_then(|r| r.status.as_deref()), Some("killed"));
         }
     }
 }

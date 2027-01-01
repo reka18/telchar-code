@@ -121,6 +121,32 @@ async fn next(rx: &mut tokio::sync::mpsc::UnboundedReceiver<super::Message>) -> 
         .expect("open")
 }
 
+/// #406: a session told its own name can't send itself a request by it,
+/// nor reach itself with `*`; the other session still gets one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_cant_send_itself_a_request_by_its_own_name() {
+    let w = World::new().await;
+    let a = w.session("ses_a", "Front", "/p").await;
+    let _b = w.session("ses_b", "Back", "/p").await;
+    let own = a
+        .peers()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.session == "ses_a")
+        .expect("its own entry")
+        .name;
+    assert_eq!(own, "front");
+    let e = a
+        .send(&own, Kind::Request, "to me", None, 0)
+        .await
+        .unwrap_err();
+    assert!(e.contains("can't send a request to itself"), "{e}");
+    let sent = a.send("*", Kind::Request, "all", None, 0).await.unwrap();
+    let to: Vec<&str> = sent.iter().filter_map(|s| s["to"].as_str()).collect();
+    assert_eq!(to, ["back"], "{sent:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn two_sessions_exchange_a_request_progress_and_response() {
     let w = World::new().await;

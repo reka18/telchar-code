@@ -95,6 +95,18 @@ same name, and messages sent to it while it was closed are waiting.
 A name another running session has can't be taken. A name held by a
 session that isn't running can be, with `/bus name`.
 
+The model learns its session's own name from `bus_peers`, whose first
+line is `You are NAME on the bus`, as tailbus's `msg_inbox` says, so it
+can tell you or another agent how to reach it (#406). The session itself
+isn't in the list below that line, and the broker refuses a request from
+a session to its own name, so it can't ask itself by mistake. A headless
+agent's requests are told the agent's name, and a `telchar run` its
+own. A UI tab that isn't on the bus now (another tab has Telchar's place
+on it) is told that instead, with no name: never the name of the tab
+that is. A tab just put on the bus, whose entry the broker hadn't
+listed yet, is told its name isn't known yet, rather than given one that
+could be another tab's.
+
 A name is at most 48 lowercase letters, digits and single dashes,
 starting with a letter and not ending with a dash, and a message id is
 letters and digits: the broker refuses any other, and delivers no kept
@@ -110,7 +122,7 @@ A session on the bus has five tools:
 
 | Tool | What it does |
 |---|---|
-| `bus_peers` | Lists the other sessions: name, project folder, agent, model, working or idle, and a headless agent's [repositories](#naming-a-repository) and how many of its requests run and wait. |
+| `bus_peers` | Says this session's own name first (`You are reviewer on the bus`, [below](#names)), then lists the other sessions: name, project folder, agent, model, working or idle, and a headless agent's [repositories](#naming-a-repository) and how many of its requests run and wait. |
 | `bus_send` | Sends a request, a progress note or a response. `to` is a name, or `*` for every other session in the same project folder (requests only). A response or progress note needs `reply_to`, the request's id. A request to a headless agent can name one of its repositories (`repo`) and a worktree (`task`): [below](#naming-a-repository). Its result says whether the message was delivered or stored, as of sending, and that `bus_inbox` with the message's id says where it is now. |
 | `bus_inbox` | Lists messages to this session that haven't been handled. A response or progress note it lists that answers one of this session's own requests is handled by being read, at most 20 a listing (it says when more wait): it doesn't arrive again or start a turn. A reply to another request is listed, not taken. A request it lists still waits for its own turn. With `id`, it shows instead where one message is now: stored until its session opens, delivered, or handled (acknowledged), and for a request whether it's answered. |
 | `bus_wait` | Waits up to ten minutes (default five) for a response or progress note to one of this session's own requests, or to the request named. A headless agent's [asks](#a-headless-agents-asks) never come here. A timeout only means nothing came yet: the request goes on. A reply it returns is handled, even one that came before the wait began: it doesn't also start a turn. If the turn is stopped before the model gets the reply, it isn't handled, and starts its own turn instead. |

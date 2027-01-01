@@ -15,7 +15,8 @@
 //!   `duration_ms`), `last_tool_name` and, with progress summaries on, a
 //!   `summary`.
 //! - `task_updated`: a `patch` of what changed: `status` (`killed` or
-//!   `stopped` among them), `is_backgrounded` (moved to the background),
+//!   `stopped` among them; the table keeps `killed` as `stopped`,
+//!   [`ended_status`]), `is_backgrounded` (moved to the background),
 //!   `description`, `end_time`.
 //! - `task_notification`: the task ended, with `status` (`completed`,
 //!   `failed`, `stopped`) and `summary`; except that a subagent that
@@ -63,7 +64,8 @@ pub struct Task {
     /// Runs in the background: nothing waits on it.
     pub background: bool,
     pub running: bool,
-    /// How it ended (`completed`, `failed`, `stopped`, `killed`).
+    /// How it ended (`completed`, `failed`, `stopped`), by
+    /// [`ended_status`]: never `killed`.
     pub status: Option<String>,
     pub tokens: u64,
     pub tool_uses: u64,
@@ -125,6 +127,22 @@ pub fn one_line(s: &str, max: usize) -> String {
         n += 1;
     }
     out.trim_end().to_string()
+}
+
+/// How a task ended, as every front end shows it (#497): Claude Code's
+/// status kept to one line, except `killed`, which is `stopped`. Claude
+/// Code reports a task someone stopped first as `killed`, in a
+/// `task_updated`, then as `stopped`, in its `task_notification`; a
+/// process that ends between the two leaves only `killed`, and the
+/// terminal, the report and the phones must still agree it was stopped.
+/// A task that failed stays `failed`.
+pub fn ended_status(s: &str) -> String {
+    let s = one_line(s, 20);
+    if s == "killed" {
+        "stopped".into()
+    } else {
+        s
+    }
 }
 
 fn text(v: &Value) -> Option<String> {
@@ -235,7 +253,7 @@ impl Table {
                     Some(s @ ("killed" | "stopped" | "completed" | "failed")) if row.running => {
                         row.running = false;
                         row.ended = Some(now_ms());
-                        row.status = Some(s.to_string());
+                        row.status = Some(ended_status(s));
                         return Some(Change::Ended(id));
                     }
                     Some("running" | "pending" | "paused") if !row.running => {
@@ -268,7 +286,7 @@ impl Table {
                 row.status = Some(
                     m["status"]
                         .as_str()
-                        .map(|s| one_line(s, 20))
+                        .map(ended_status)
                         .unwrap_or_else(|| "completed".into()),
                 );
                 was.then_some(Change::Ended(id))
@@ -374,7 +392,7 @@ impl Table {
         for t in self.rows.values_mut().filter(|t| t.running) {
             t.running = false;
             t.ended = Some(now_ms());
-            t.status = Some(status.to_string());
+            t.status = Some(ended_status(status));
             ended.push(t.id.clone());
         }
         ended
