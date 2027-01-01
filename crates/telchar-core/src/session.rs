@@ -189,6 +189,39 @@ fn show_context_compaction(sink: &mut dyn Sink, c: &telchar_ai::ContextCompactio
 /// The status while Claude Code compacts its context (D119).
 pub const COMPACTING_STATUS: &str = "compacting";
 
+/// The status while a turn waits for the check whether the sandbox works
+/// (#523), once it has taken [`SANDBOX_STATUS_AFTER`].
+pub const SANDBOX_CHECK_STATUS: &str = "checking the sandbox";
+
+const SANDBOX_STATUS_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How long a turn waits for the check before going on without the
+/// notice; the check goes on, and a later turn gives the notice.
+const SANDBOX_NOTICE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// `notice` ([`tool::shell::Jobs::take_sandbox_notice`]) if it comes
+/// within `wait`, with [`SANDBOX_CHECK_STATUS`] shown after `status_after`
+/// until it does or the wait ends; `None` when it doesn't come in time.
+/// Dropping `notice` leaves the notice untaken and the check running.
+pub(crate) async fn wait_for_sandbox_notice(
+    notice: impl std::future::Future<Output = Option<String>>,
+    sink: &mut dyn Sink,
+    status_after: std::time::Duration,
+    wait: std::time::Duration,
+) -> Option<String> {
+    tokio::pin!(notice);
+    if let Ok(n) = tokio::time::timeout(status_after, &mut notice).await {
+        return n;
+    }
+    sink.status(Some(SANDBOX_CHECK_STATUS));
+    let n = tokio::time::timeout(wait.saturating_sub(status_after), notice)
+        .await
+        .ok()
+        .flatten();
+    sink.status(None);
+    n
+}
+
 /// What Claude Code's compaction came to (D119):
 /// `Claude Code compacted its context (46.7k → 9.6k tokens)`.
 pub fn compacted_notice(before: Option<u64>, after: Option<u64>) -> String {
@@ -4234,8 +4267,17 @@ impl Session {
         // What changed since the last turn comes before the new prompt; a
         // baseline that cannot be made yet leaves the prompt unsent.
         self.mcp.refresh().await;
-        // Once per session: commands run without the sandbox.
-        if let Some(n) = self.jobs.take_sandbox_notice() {
+        // Once per session: commands run without the sandbox. Where that
+        // needs the check whether the sandbox works here, the turn waits
+        // for it only briefly; a later turn gives the notice.
+        if let Some(n) = wait_for_sandbox_notice(
+            self.jobs.take_sandbox_notice(),
+            sink,
+            SANDBOX_STATUS_AFTER,
+            SANDBOX_NOTICE_WAIT,
+        )
+        .await
+        {
             sink.notice(&n);
         }
         if self.codemode_on() && !self.loaded.config.openapi.is_empty() {
@@ -6054,7 +6096,19 @@ impl Session {
                     jobs: Some(self.jobs.clone()),
                     ..self.attach_ctx()
                 };
-                let allow = |cmd: &str| crate::tool::shell::prepare_template(&ctx, cmd, &self.cwd);
+                // Whether it runs sandboxed is settled here, off the async
+                // workers, and only when it runs a command.
+                let decision = if crate::command::has_shell(&text) {
+                    Some(self.jobs.sandbox_decision_async().await)
+                } else {
+                    None
+                };
+                let allow = |cmd: &str| match &decision {
+                    Some(d) => {
+                        crate::tool::shell::prepare_template_decided(&ctx, cmd, &self.cwd, d)
+                    }
+                    None => crate::tool::shell::prepare_template(&ctx, cmd, &self.cwd),
+                };
                 crate::command::interpolate_shell(&text, &self.shell, &self.cwd, &allow).await
             }
         }
@@ -6753,11 +6807,16 @@ impl Session {
         // commands do (see `codemode::helper_sandbox`).
         let mut rules = self.gate.configured().to_vec();
         rules.extend(self.gate.saved());
-        let sandbox = crate::codemode::helper_sandbox(
+        let sandbox = match crate::codemode::helper_sandbox_checked(
             &self.jobs.sandbox_settings(),
-            &self.jobs.sandbox_support(),
+            self.jobs.sandbox_support_async(),
             &rules,
-        );
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(message) => return (message, true, vec![]),
+        };
         let out = crate::codemode::execute(
             sandbox.as_ref(),
             code,

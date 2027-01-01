@@ -298,17 +298,33 @@ fn the_helper_is_sandboxed_where_commands_are() {
         ..Default::default()
     };
     let deny = Rule::new("read", "/opt/vault-test/*", Effect::Deny);
-    assert!(helper_sandbox(&on, &Support::Yes, &[]).is_some());
-    assert!(helper_sandbox(&allowlist, &Support::Yes, &[]).is_some());
-    assert!(helper_sandbox(&off, &Support::Yes, &[]).is_none());
-    assert!(helper_sandbox(&on, &no, &[]).is_none());
+    assert!(helper_sandbox(&on, &Support::Yes, &[]).unwrap().is_some());
+    assert!(helper_sandbox(&allowlist, &Support::Yes, &[])
+        .unwrap()
+        .is_some());
+    assert!(helper_sandbox(&off, &Support::Yes, &[]).unwrap().is_none());
+    assert!(helper_sandbox(&on, &no, &[]).unwrap().is_none());
     let run = Settings {
         unsupported: Some(crate::sandbox::Unsupported::Run),
         ..Default::default()
     };
-    assert!(helper_sandbox(&run, &no, &[]).is_none());
+    assert!(helper_sandbox(&run, &no, &[]).unwrap().is_none());
+    // A check that didn't answer refuses the program rather than running
+    // the helper unsandboxed, whatever `unsupported` says; with the
+    // sandbox off there is nothing to check.
+    let unanswered = Support::Unanswered("the check didn't answer".into());
+    for s in [&on, &run] {
+        let e = helper_sandbox(s, &unanswered, &[]).unwrap_err();
+        assert!(
+            e.contains("didn't answer") && e.starts_with("Not run"),
+            "{e}"
+        );
+    }
+    assert!(helper_sandbox(&off, &unanswered, &[]).unwrap().is_none());
     // Whatever the settings allow commands, the helper gets none of it.
-    let p = helper_sandbox(&all, &Support::Yes, std::slice::from_ref(&deny)).unwrap();
+    let p = helper_sandbox(&all, &Support::Yes, std::slice::from_ref(&deny))
+        .unwrap()
+        .unwrap();
     assert_eq!(p.network, Network::None);
     assert!(p.write.is_empty());
     assert!(p.sockets.is_empty());

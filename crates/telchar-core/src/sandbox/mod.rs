@@ -166,12 +166,159 @@ pub enum Support {
     Yes,
     /// It can't; why, for messages and `telchar debug sandbox`.
     No(String),
+    /// The check didn't answer in time ([`PROBE_LIMIT`], [`PROBE_TRIES`]
+    /// times), so nobody knows; why. Never counts as supported, and isn't
+    /// `No` either: `"unsupported": "run"` doesn't run commands unsandboxed
+    /// on it ([`decide`]). Kept only for [`UNANSWERED_FOR`], then checked
+    /// again.
+    Unanswered(String),
 }
 
-/// Whether this machine can sandbox commands, worked out once.
+/// How long one check whether the sandbox works may take. It normally
+/// takes milliseconds.
+pub const PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How many times a check that doesn't answer is made before giving up.
+pub const PROBE_TRIES: u32 = 2;
+
+/// How long an unanswered check is the answer before the next caller
+/// checks again: commands meanwhile are refused at once.
+pub const UNANSWERED_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether this machine can sandbox commands, worked out once: a `Yes` or
+/// `No` is kept for the life of the process, an `Unanswered` only for
+/// [`UNANSWERED_FOR`]. Callers at the same time share one check. Blocks the calling thread
+/// while a check runs (at most [`PROBE_LIMIT`] × [`PROBE_TRIES`]); async
+/// code calls [`support_async`].
 pub fn support() -> Support {
-    static SUPPORT: std::sync::OnceLock<Support> = std::sync::OnceLock::new();
-    SUPPORT.get_or_init(probe).clone()
+    PROBE.get(probe)
+}
+
+/// [`support`], with a check that has to run made on a blocking thread,
+/// never an async worker.
+pub async fn support_async() -> Support {
+    PROBE.get_async(probe).await
+}
+
+static PROBE: Probe = Probe::new();
+
+/// One process's check whether the sandbox works: made by one caller at a
+/// time, the others waiting for its answer; kept once it is `Yes` or `No`,
+/// and for `unanswered_for` when it is `Unanswered`.
+#[doc(hidden)]
+pub struct Probe {
+    state: std::sync::Mutex<ProbeState>,
+    done: std::sync::Condvar,
+    unanswered_for: std::time::Duration,
+}
+
+struct ProbeState {
+    settled: Option<Support>,
+    /// The last unanswered check, and when it ended.
+    unanswered: Option<(std::time::Instant, Support)>,
+    running: bool,
+    /// Checks finished, and the last one's answer: what a caller that
+    /// waited for a check gets when it didn't settle.
+    finished: u64,
+    last: Option<Support>,
+}
+
+impl Default for Probe {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Probe {
+    pub const fn new() -> Self {
+        Self::with_unanswered_for(UNANSWERED_FOR)
+    }
+
+    /// A probe that keeps an unanswered check for `unanswered_for`.
+    pub const fn with_unanswered_for(unanswered_for: std::time::Duration) -> Self {
+        Probe {
+            state: std::sync::Mutex::new(ProbeState {
+                settled: None,
+                unanswered: None,
+                running: false,
+                finished: 0,
+                last: None,
+            }),
+            done: std::sync::Condvar::new(),
+            unanswered_for,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ProbeState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The kept answer, if there is one: `Yes` or `No`, or an unanswered
+    /// check less than `unanswered_for` ago.
+    pub fn settled(&self) -> Option<Support> {
+        let s = self.lock();
+        self.kept(&s)
+    }
+
+    fn kept(&self, s: &ProbeState) -> Option<Support> {
+        if let Some(a) = &s.settled {
+            return Some(a.clone());
+        }
+        match &s.unanswered {
+            Some((at, a)) if at.elapsed() < self.unanswered_for => Some(a.clone()),
+            _ => None,
+        }
+    }
+
+    /// The kept answer, else `check`'s (or, when another caller's check is
+    /// running, that one's). A check that panics counts as unanswered.
+    pub fn get(&self, check: impl FnOnce() -> Support) -> Support {
+        let mut s = self.lock();
+        if let Some(a) = self.kept(&s) {
+            return a;
+        }
+        if s.running {
+            let seen = s.finished;
+            while s.finished == seen {
+                s = self.done.wait(s).unwrap_or_else(|e| e.into_inner());
+            }
+            return s
+                .settled
+                .clone()
+                .or_else(|| s.last.clone())
+                .unwrap_or_else(|| Support::Unanswered("the check didn't finish".into()));
+        }
+        s.running = true;
+        drop(s);
+        let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(check))
+            .unwrap_or_else(|_| Support::Unanswered("the check failed unexpectedly".into()));
+        let mut s = self.lock();
+        s.running = false;
+        s.finished += 1;
+        if matches!(answer, Support::Unanswered(_)) {
+            s.unanswered = Some((std::time::Instant::now(), answer.clone()));
+        } else {
+            s.settled = Some(answer.clone());
+        }
+        s.last = Some(answer.clone());
+        drop(s);
+        self.done.notify_all();
+        answer
+    }
+
+    /// [`Probe::get`], waiting on a blocking thread unless the answer is
+    /// kept already.
+    pub async fn get_async(
+        &'static self,
+        check: impl FnOnce() -> Support + Send + 'static,
+    ) -> Support {
+        if let Some(a) = self.settled() {
+            return a;
+        }
+        tokio::task::spawn_blocking(move || self.get(check))
+            .await
+            .unwrap_or_else(|e| Support::Unanswered(format!("the check failed: {e}")))
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -207,22 +354,32 @@ pub enum Decision {
 /// The setting that runs commands on a machine that can't sandbox.
 pub const RUN_SETTING: &str = r#""sandbox": {"unsupported": "run"}"#;
 
-/// What `settings` and `support` make of a session's commands.
-pub fn decide(settings: &Settings, support: &Support) -> Decision {
+/// What `settings` make of a session's commands whatever the machine can
+/// do: the sandbox off, or `"network": "allowlist"`. Then nobody needs to
+/// check whether the sandbox works ([`support`]).
+pub fn decided_early(settings: &Settings) -> Option<Decision> {
     if !settings.enabled() {
-        return Decision::Unsandboxed {
+        return Some(Decision::Unsandboxed {
             notice: "The sandbox is off (\"sandbox\": {\"enabled\": false} in your config): \
                      shell commands can write anywhere you can."
                 .into(),
-        };
+        });
     }
     if settings.network() == Network::Allowlist {
-        return Decision::Refuse {
+        return Some(Decision::Refuse {
             message: "Not run: \"sandbox\": {\"network\": \"allowlist\"} isn't available yet \
                       (it needs a proxy Telchar doesn't have yet). Set \"network\" to \"all\" \
                       or \"none\" in your config."
                 .into(),
-        };
+        });
+    }
+    None
+}
+
+/// What `settings` and `support` make of a session's commands.
+pub fn decide(settings: &Settings, support: &Support) -> Decision {
+    if let Some(d) = decided_early(settings) {
+        return d;
     }
     match support {
         Support::Yes => Decision::Enforce,
@@ -241,6 +398,17 @@ pub fn decide(settings: &Settings, support: &Support) -> Decision {
                      {RUN_SETTING} to your config. `telchar debug sandbox` says more."
                 ),
             },
+        },
+        // Not knowing isn't "can't": a busy machine whose check was slow
+        // can sandbox, so `"unsupported": "run"` doesn't drop the sandbox
+        // here.
+        Support::Unanswered(why) => Decision::Refuse {
+            message: format!(
+                "Not run: Telchar couldn't tell whether this machine can sandbox shell \
+                 commands ({why}), so it doesn't run the agent's commands. It checks again \
+                 a minute after that check; if this keeps happening, `telchar debug sandbox` \
+                 says more."
+            ),
         },
     }
 }
@@ -2051,3 +2219,6 @@ mod tests;
 
 #[cfg(test)]
 mod gpg_tests;
+
+#[cfg(test)]
+mod probe_tests;

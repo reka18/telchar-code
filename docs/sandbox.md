@@ -489,6 +489,23 @@ add "sandbox": {"unsupported": "run"} to your config.
 With `"unsupported": "run"`, commands run without the sandbox, with the
 once-per-session notice.
 
+Whether the sandbox works here is checked only when the answer matters: not
+with `"enabled": false` or `"network": "allowlist"`, and not for a custom
+command that runs no `` !`cmd` ``. The first command that needs it checks (on
+macOS by running `sandbox-exec`, which normally takes milliseconds), and a
+`yes` or `no` is kept until Telchar exits. With `"unsupported": "run"` the
+first turn checks too, for the notice; it waits for that a few seconds at
+most (a status line shows "Checking the sandbox" after a second), and if the
+answer comes later, the notice comes with the next turn.
+
+A check that doesn't answer within 10 seconds is stopped and tried once more.
+If that doesn't answer either, Telchar can't tell whether this machine can
+sandbox: it refuses the agent's commands, templates' commands and Code Mode's
+programs, even with `"unsupported": "run"`, since a busy machine may well
+sandbox. That answer is kept for a minute, so commands meanwhile are refused
+at once, then checked again. `telchar debug sandbox` says `supported:
+unknown` then. The Linux check makes no child process and doesn't wait.
+
 ## `telchar debug sandbox`
 
 Prints whether this machine can sandbox commands (and why not), what happens

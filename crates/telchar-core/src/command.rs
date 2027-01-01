@@ -484,6 +484,16 @@ pub fn expand(template: &str, args: &str) -> String {
 /// it (see [`crate::tool::shell::prepare_template`]), or why not.
 pub type Allow<'a> = &'a (dyn Fn(&str) -> Result<crate::tool::shell::Template, String> + Sync);
 
+/// The `` !`cmd` `` of a template.
+fn shell_re() -> regex::Regex {
+    regex::Regex::new(r"!`([^`]+)`").unwrap()
+}
+
+/// Whether `text` has a `` !`cmd` `` for [`interpolate_shell`] to run.
+pub fn has_shell(text: &str) -> bool {
+    shell_re().is_match(text)
+}
+
 /// Replace each `` !`cmd` `` in `text` with what `cmd` prints (stdout and
 /// stderr together), run with `shell` in `cwd` with no input, two at a
 /// time, as OpenCode's command templates do. Runs after argument
@@ -501,7 +511,7 @@ pub async fn interpolate_shell(
     cwd: &Path,
     allow: Allow<'_>,
 ) -> anyhow::Result<String> {
-    let re = regex::Regex::new(r"!`([^`]+)`").unwrap();
+    let re = shell_re();
     let sources: Vec<String> = re.captures_iter(text).map(|c| c[1].to_string()).collect();
     if sources.is_empty() {
         return Ok(text.to_string());

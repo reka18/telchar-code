@@ -299,25 +299,194 @@ pub fn wrap_os(
 /// Whether `sandbox-exec` is there and applies a profile here (it fails
 /// inside another sandbox, for one).
 pub fn probe() -> Support {
-    if !Path::new(SANDBOX_EXEC).is_file() {
-        return Support::No(format!("{SANDBOX_EXEC} is missing"));
+    probe_with(
+        Path::new(SANDBOX_EXEC),
+        &["-p", "(version 1)\n(allow default)\n", "/usr/bin/true"],
+        super::PROBE_LIMIT,
+        super::PROBE_TRIES,
+    )
+}
+
+/// [`probe`] with `program` and `args` standing in for `sandbox-exec`'s:
+/// each try may take `limit`, after which the program (and anything it
+/// started in its process group) is killed and reaped and the next try
+/// made. `tries` tries without an answer make it
+/// [`Support::Unanswered`].
+#[doc(hidden)]
+pub fn probe_with(
+    program: &Path,
+    args: &[&str],
+    limit: std::time::Duration,
+    tries: u32,
+) -> Support {
+    let name = program.display();
+    if !program.is_file() {
+        return Support::No(format!("{name} is missing"));
     }
-    let out = std::process::Command::new(SANDBOX_EXEC)
-        .args(["-p", "(version 1)\n(allow default)\n", "/usr/bin/true"])
+    for _ in 0..tries {
+        if let Some(answer) = probe_once(program, args, limit) {
+            return answer;
+        }
+    }
+    let secs = limit.as_secs_f64();
+    Support::Unanswered(format!(
+        "the check that {name} works didn't answer within {secs} seconds, {}",
+        match tries {
+            1 => "once".to_string(),
+            2 => "twice".to_string(),
+            n => format!("{n} times"),
+        }
+    ))
+}
+
+/// The most of a check's error output kept for its message; the rest is
+/// read and dropped, so a check that writes a lot never blocks on it.
+const STDERR_CAP: usize = 4096;
+
+/// One try: its answer, or `None` when it didn't answer within `limit`.
+/// Its error output is read as it runs, up to [`STDERR_CAP`]. Once it
+/// exits, and before it is reaped (so its process group can't be anyone
+/// else's), whatever else of its group is left is killed, which closes the
+/// output; nothing is waited for past `limit`.
+fn probe_once(program: &Path, args: &[&str], limit: std::time::Duration) -> Option<Support> {
+    use std::io::Read;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    let name = program.display();
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .output();
-    match out {
-        Ok(o) if o.status.success() => Support::Yes,
-        Ok(o) => {
-            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
-            Support::No(if err.is_empty() {
-                format!("{SANDBOX_EXEC} failed ({})", o.status)
-            } else {
-                format!("{SANDBOX_EXEC} failed: {err}")
-            })
-        }
-        Err(e) => Support::No(format!("can't run {SANDBOX_EXEC}: {e}")),
+        .stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return Some(Support::No(format!("can't run {name}: {e}"))),
+    };
+    let deadline = Instant::now() + limit;
+    let err: Arc<Mutex<Vec<u8>>> = Arc::default();
+    let (eof_tx, eof) = std::sync::mpsc::channel::<()>();
+    if let Some(mut pipe) = child.stderr.take() {
+        let err = err.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = pipe.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                let mut e = err.lock().unwrap_or_else(|e| e.into_inner());
+                let room = STDERR_CAP.saturating_sub(e.len());
+                e.extend_from_slice(&buf[..n.min(room)]);
+            }
+            let _ = eof_tx.send(());
+        });
     }
+    let exited = loop {
+        match has_exited(&mut child) {
+            Exit::Running => {}
+            e => break Some(e),
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break None;
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(10)));
+    };
+    // Not reaped yet, so its process group is still its own.
+    if exited != Some(Exit::Reaped) {
+        kill_group(&child);
+    }
+    if exited.is_some() {
+        // The rest of its group is gone, so the output closes now; a
+        // process that can't die yet doesn't hold this past the limit.
+        let _ = eof.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        let status = match child.wait() {
+            Ok(s) => s,
+            Err(e) => return Some(Support::No(format!("can't wait for {name}: {e}"))),
+        };
+        if status.success() {
+            return Some(Support::Yes);
+        }
+        let err = String::from_utf8_lossy(&err.lock().unwrap_or_else(|e| e.into_inner()))
+            .trim()
+            .to_string();
+        return Some(Support::No(if err.is_empty() {
+            format!("{name} failed ({status})")
+        } else {
+            format!("{name} failed: {err}")
+        }));
+    }
+    let _ = child.kill();
+    // Reaped here, unless it can't die yet (stuck in the kernel): then a
+    // thread of its own waits, so this check still ends on time.
+    let grace = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < grace {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Exit {
+    Running,
+    /// Exited, not reaped: its process id and group are still its own.
+    Unreaped,
+    /// Exited and reaped (where `waitid` couldn't be used).
+    Reaped,
+}
+
+/// Whether `child` has exited, without reaping it where that can be done
+/// (`waitid` with `WNOWAIT`).
+#[cfg(unix)]
+fn has_exited(child: &mut std::process::Child) -> Exit {
+    // SAFETY: an all-zero siginfo_t is valid; waitid writes into it.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is a valid siginfo_t to write.
+    let r = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            child.id() as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if r != 0 {
+        return match child.try_wait() {
+            Ok(None) => Exit::Running,
+            _ => Exit::Reaped,
+        };
+    }
+    // With WNOHANG and no child that exited, nothing is written.
+    if info.si_signo != 0 {
+        Exit::Unreaped
+    } else {
+        Exit::Running
+    }
+}
+
+#[cfg(not(unix))]
+fn has_exited(child: &mut std::process::Child) -> Exit {
+    match child.try_wait() {
+        Ok(None) => Exit::Running,
+        _ => Exit::Reaped,
+    }
+}
+
+/// Kill what is left of `child`'s process group. Only for a child not yet
+/// reaped, whose group can't be anyone else's.
+fn kill_group(child: &std::process::Child) {
+    #[cfg(unix)]
+    // SAFETY: killpg takes no pointers.
+    unsafe {
+        libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+    }
+    #[cfg(not(unix))]
+    let _ = child;
 }

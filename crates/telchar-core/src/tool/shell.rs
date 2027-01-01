@@ -1077,16 +1077,47 @@ impl Jobs {
             .unwrap_or_else(crate::sandbox::support)
     }
 
+    /// [`Jobs::sandbox_support`], with a check that has to run made off
+    /// the async workers ([`crate::sandbox::support_async`]).
+    pub async fn sandbox_support_async(&self) -> crate::sandbox::Support {
+        let set = self.shared.support.lock().unwrap().clone();
+        match set {
+            Some(s) => s,
+            None => crate::sandbox::support_async().await,
+        }
+    }
+
     /// What happens to the session's commands (see [`crate::sandbox::decide`]).
+    /// Whether the sandbox works here is checked only when the settings
+    /// leave that to decide.
     pub fn sandbox_decision(&self) -> crate::sandbox::Decision {
-        crate::sandbox::decide(&self.sandbox_settings(), &self.sandbox_support())
+        let settings = self.sandbox_settings();
+        crate::sandbox::decided_early(&settings)
+            .unwrap_or_else(|| crate::sandbox::decide(&settings, &self.sandbox_support()))
+    }
+
+    /// [`Jobs::sandbox_decision`], off the async workers.
+    pub async fn sandbox_decision_async(&self) -> crate::sandbox::Decision {
+        let settings = self.sandbox_settings();
+        match crate::sandbox::decided_early(&settings) {
+            Some(d) => d,
+            None => crate::sandbox::decide(&settings, &self.sandbox_support_async().await),
+        }
     }
 
     /// The notice that the session's commands run without the sandbox,
     /// the first time it is asked for; `None` after that, and when they
-    /// are sandboxed (or refused, which each refusal says).
-    pub fn take_sandbox_notice(&self) -> Option<String> {
-        match self.sandbox_decision() {
+    /// are sandboxed (or refused, which each refusal says). Whether the
+    /// sandbox works is checked only where its answer can bring the
+    /// notice: with `"unsupported": "run"`.
+    pub async fn take_sandbox_notice(&self) -> Option<String> {
+        let settings = self.sandbox_settings();
+        let decision = match crate::sandbox::decided_early(&settings) {
+            Some(d) => d,
+            None if settings.unsupported() != crate::sandbox::Unsupported::Run => return None,
+            None => crate::sandbox::decide(&settings, &self.sandbox_support_async().await),
+        };
+        match decision {
             crate::sandbox::Decision::Unsandboxed { notice } => {
                 (!self.shared.sandbox_noticed.swap(true, Ordering::SeqCst)).then_some(notice)
             }
@@ -2558,7 +2589,7 @@ pub async fn run(ctx: &Ctx<'_>, input: &Value) -> Outcome {
         );
     }
     let jobs = ctx.jobs.clone().unwrap_or_default();
-    let sandboxed = match jobs.sandbox_decision() {
+    let sandboxed = match jobs.sandbox_decision_async().await {
         crate::sandbox::Decision::Enforce => true,
         crate::sandbox::Decision::Unsandboxed { .. } => false,
         crate::sandbox::Decision::Refuse { message } => return Err(message),
@@ -2832,9 +2863,21 @@ impl Template {
 /// should carry the session's jobs: they hold its temp folder and carry
 /// its `sandbox` settings.
 pub fn prepare_template(ctx: &Ctx<'_>, command: &str, dir: &Path) -> Result<Template, String> {
+    let decision = ctx.jobs.clone().unwrap_or_default().sandbox_decision();
+    prepare_template_decided(ctx, command, dir, &decision)
+}
+
+/// [`prepare_template`] with the sandbox decision made already (by
+/// [`Jobs::sandbox_decision_async`], off the async workers).
+pub fn prepare_template_decided(
+    ctx: &Ctx<'_>,
+    command: &str,
+    dir: &Path,
+    decision: &crate::sandbox::Decision,
+) -> Result<Template, String> {
     let grants = authorize_grants(ctx, command, dir)?;
     let jobs = ctx.jobs.clone().unwrap_or_default();
-    let sandboxed = match jobs.sandbox_decision() {
+    let sandboxed = match decision.clone() {
         crate::sandbox::Decision::Enforce => true,
         crate::sandbox::Decision::Unsandboxed { .. } => false,
         crate::sandbox::Decision::Refuse { message } => return Err(message),
