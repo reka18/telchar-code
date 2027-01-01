@@ -884,23 +884,12 @@ impl Runner {
         // as this tab's session, in the UI's queue for its member: ahead of
         // the move to the tab shown that the stop may let go (#520).
         if self.task.is_some() {
-            if let Some(b) = self.bus.clone() {
-                let tx = self.tx.clone();
-                let session = self.session_id.clone();
-                // The turn stopped now: another may begin before the
-                // queue gets to these, and its requests aren't this one's.
-                let turn = b.turn_of(&session);
-                self.bus_spawn(async move {
-                    let done = b.cancel_turn(&session, turn).await;
-                    if !done.is_empty() {
-                        let _ = tx.send(Ev::Notice(format!(
-                            "⇄ cancelled this turn's request{} to headless agents: {}",
-                            if done.len() == 1 { "" } else { "s" },
-                            done.join(", ")
-                        )));
-                    }
-                });
-            }
+            self.bus_call_off_turn(
+                self.session_id.clone(),
+                self.tx.clone(),
+                "this turn's",
+                true,
+            );
         }
         if let Some(mut t) = self.task.take() {
             t.abort();

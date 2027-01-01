@@ -3433,6 +3433,28 @@ impl Fake {
             .unwrap();
     }
 
+    /// Answer call `rid` with `data`.
+    pub(crate) async fn reply_with(&self, rid: &serde_json::Value, data: serde_json::Value) {
+        self.write(serde_json::json!({"t": "reply", "rid": rid, "ok": true, "data": data}))
+            .await;
+    }
+
+    /// Deliver `m` on the latest connection.
+    pub(crate) async fn deliver(&self, m: &super::Message) {
+        self.write(serde_json::json!({"t": "deliver", "message": m}))
+            .await;
+    }
+
+    async fn write(&self, frame: serde_json::Value) {
+        use tokio::io::AsyncWriteExt;
+        let mut out = self.out.lock().await;
+        out.as_mut()
+            .unwrap()
+            .write_all(format!("{frame}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+
     /// Close the latest connection, as a broker that went would.
     async fn hang_up(&self) {
         self.out.lock().await.take();
@@ -3775,4 +3797,417 @@ async fn a_one_try_member_waits_out_a_silent_broker() {
     f.reply(&ack["rid"], true).await;
     let ack = f.call_goes(&b, "01B").await;
     assert_eq!(ack["id"], "01B", "{ack}");
+}
+
+/// Message `id` of `kind` to `ses_a`, from a headless agent, for the
+/// stand-in broker to deliver.
+fn to_a(id: &str, kind: Kind, reply_to: Option<&str>) -> super::Message {
+    super::Message {
+        id: id.into(),
+        kind,
+        from: "ses_w".into(),
+        from_name: "worker".into(),
+        to: "ses_a".into(),
+        to_name: "t".into(),
+        reply_to: reply_to.map(str::to_string),
+        body: "x".into(),
+        sent: 0,
+        hop: 0,
+        project: "/p".into(),
+        via: None,
+        from_kind: None,
+        repo: None,
+        task: None,
+    }
+}
+
+/// `b` sends a request, which the stand-in broker says went to a headless
+/// agent as `id`: tracked for the turn its session is in.
+async fn headless_request(f: &mut Fake, b: &Bus, id: &str) {
+    let sending = {
+        let b = b.clone();
+        tokio::spawn(async move { b.send("worker", Kind::Request, "job", None, 0).await })
+    };
+    let l = f.line().await;
+    assert_eq!(
+        (l["op"].as_str(), l["kind"].as_str()),
+        (Some("send"), Some("request")),
+        "{l}"
+    );
+    f.reply_with(
+        &l["rid"],
+        serde_json::json!([{"id": id, "to": "worker", "delivered": true, "kind": "headless"}]),
+    )
+    .await;
+    sending.await.unwrap().unwrap();
+}
+
+/// A stop of `session`'s turn `turn` on `b` ([`Bus::call_off_turn`]),
+/// the stand-in broker taking the cancels for the requests in `took`,
+/// refusing those in `refused`, and hanging up on the rest, so they don't
+/// get through (the member joins again): the requests it was sent a
+/// cancel for, sorted, and what the stop says.
+async fn stop(
+    f: &mut Fake,
+    b: &Bus,
+    session: &str,
+    turn: u64,
+    took: &[&str],
+    refused: &[&str],
+) -> (Vec<String>, super::client::CallOff) {
+    let mut stopping = {
+        let b = b.clone();
+        let session = session.to_string();
+        tokio::spawn(async move { b.call_off_turn(&session, turn).await })
+    };
+    let mut sent = Vec::new();
+    loop {
+        let l = tokio::select! {
+            l = f.line() => l,
+            done = &mut stopping => {
+                sent.sort();
+                return (sent, done.unwrap());
+            }
+        };
+        assert_eq!(
+            (l["op"].as_str(), l["kind"].as_str()),
+            (Some("send"), Some("cancel")),
+            "{l}"
+        );
+        let id = l["reply_to"].as_str().unwrap().to_string();
+        if took.contains(&id.as_str()) {
+            f.reply_with(&l["rid"], serde_json::json!([])).await;
+        } else if refused.contains(&id.as_str()) {
+            f.reply(&l["rid"], false).await;
+        } else {
+            lose(f).await;
+        }
+        sent.push(id);
+    }
+}
+
+/// Hang up on the member, and see it join again.
+async fn lose(f: &mut Fake) {
+    f.hang_up().await;
+    let hello = f.line().await;
+    assert_eq!(hello["op"], "hello", "{hello}");
+}
+
+/// Move `b` to session `to`, the stand-in broker taking it.
+async fn move_to(f: &mut Fake, b: &Bus, to: &str) {
+    let moving = {
+        let b = b.clone();
+        let to = to.to_string();
+        tokio::spawn(async move {
+            b.update(Change {
+                session: Some(to),
+                ..Default::default()
+            })
+            .await
+        })
+    };
+    let l = f.line().await;
+    assert_eq!(l["op"], "update", "{l}");
+    f.reply(&l["rid"], true).await;
+    moving.await.unwrap().unwrap();
+}
+
+fn ids(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| s.to_string()).collect()
+}
+
+/// #527: a cancel that didn't get through (the connection lost) leaves
+/// its request tracked, and the session's next stop tries it again, with
+/// that turn's own. Before, the request was forgotten before its cancel
+/// was sent, so nothing ever tried again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_that_didnt_get_through_is_tried_again_at_the_next_stop() {
+    let mut f = Fake::start().await;
+    let b = f.member("ses_a").await;
+    b.begin_turn("ses_a");
+    headless_request(&mut f, &b, "01R").await;
+    let (sent, out) = stop(&mut f, &b, "ses_a", 1, &[], &[]).await;
+    assert_eq!(sent, ["01R"]);
+    assert_eq!(out.again, ["01R"], "{out:?}");
+    assert!(out.done.is_empty() && out.failed.is_empty(), "{out:?}");
+    assert_eq!(
+        b.outstanding(),
+        ["01R"],
+        "a cancel not taken forgot its request"
+    );
+    // The next turn's stop: its own request, and the one still owed.
+    b.begin_turn("ses_a");
+    headless_request(&mut f, &b, "01S").await;
+    let (sent, out) = stop(&mut f, &b, "ses_a", 2, &["01R", "01S"], &[]).await;
+    assert_eq!(sent, ["01R", "01S"]);
+    assert_eq!(out.done, ["01R", "01S"]);
+    assert!(b.outstanding().is_empty(), "{:?}", b.outstanding());
+    // Another session's stop never tries this one's.
+    b.begin_turn("ses_a");
+    headless_request(&mut f, &b, "01T").await;
+    let (sent, _) = stop(&mut f, &b, "ses_a", 3, &[], &[]).await;
+    assert_eq!(sent, ["01T"]);
+    let (sent, out) = stop(&mut f, &b, "ses_z", 1, &[], &[]).await;
+    assert!(sent.is_empty(), "{sent:?}");
+    assert_eq!(out, Default::default());
+    assert!(f.quiet(Duration::from_millis(200)).await);
+}
+
+/// #527: a cancel that keeps not getting through is tried at most three
+/// times in all, then the request is forgotten; and one answered
+/// meanwhile is never tried again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_cancel_isnt_tried_forever_nor_once_answered() {
+    let mut f = Fake::start().await;
+    let b = f.member("ses_a").await;
+    let mut rx = b.incoming().unwrap();
+    b.begin_turn("ses_a");
+    headless_request(&mut f, &b, "01R").await;
+    headless_request(&mut f, &b, "01Q").await;
+    let (sent, _) = stop(&mut f, &b, "ses_a", 1, &[], &[]).await;
+    assert_eq!(sent, ["01Q", "01R"]);
+    // 01Q is answered meanwhile.
+    f.deliver(&to_a("01ANS", Kind::Response, Some("01Q"))).await;
+    assert_eq!(next(&mut rx).await.id, "01ANS");
+    assert_eq!(b.outstanding(), ["01R"]);
+    b.begin_turn("ses_a");
+    let (sent, out) = stop(&mut f, &b, "ses_a", 2, &[], &[]).await;
+    assert_eq!(sent, ["01R"], "an answered request was called off");
+    assert_eq!(out.again, ["01R"]);
+    b.begin_turn("ses_a");
+    let (sent, out) = stop(&mut f, &b, "ses_a", 3, &[], &[]).await;
+    assert_eq!(sent, ["01R"]);
+    // Three tries: forgotten, and said not to be tried again.
+    assert_eq!(out.failed, ["01R"], "{out:?}");
+    assert!(b.outstanding().is_empty(), "{:?}", b.outstanding());
+    b.begin_turn("ses_a");
+    let (sent, out) = stop(&mut f, &b, "ses_a", 4, &[], &[]).await;
+    assert!(sent.is_empty(), "{sent:?}");
+    assert_eq!(out, Default::default());
+    // The model's own call off that doesn't get through is tracked the
+    // same way: it counts as a try, and the next stop makes the next.
+    b.begin_turn("ses_a");
+    headless_request(&mut f, &b, "01M").await;
+    let cancelling = {
+        let b = b.clone();
+        tokio::spawn(async move { b.cancel("01M").await })
+    };
+    let l = f.line().await;
+    assert_eq!(l["reply_to"], "01M", "{l}");
+    lose(&mut f).await;
+    assert!(cancelling.await.unwrap().is_err());
+    assert_eq!(b.outstanding(), ["01M"]);
+    let (sent, out) = stop(&mut f, &b, "ses_a", 5, &["01M"], &[]).await;
+    assert_eq!((sent, out.done), (ids(&["01M"]), ids(&["01M"])));
+    assert!(b.outstanding().is_empty());
+}
+
+/// #527: a cancel refused, by the broker or here because the member isn't
+/// on the request's session ([`Bus::as_session`]), isn't tried again: the
+/// next stop is of a later turn, whose user may want that request kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_cancel_isnt_tried_again() {
+    let mut f = Fake::start().await;
+    let b = f.member("ses_a").await;
+    b.begin_turn("ses_a");
+    headless_request(&mut f, &b, "01R").await;
+    headless_request(&mut f, &b, "01Q").await;
+    let (sent, out) = stop(&mut f, &b, "ses_a", 1, &[], &["01Q", "01R"]).await;
+    assert_eq!(sent, ["01Q", "01R"]);
+    assert_eq!(out.failed, ["01Q", "01R"], "{out:?}");
+    assert!(out.again.is_empty(), "{out:?}");
+    let e = b.as_session("ses_x").cancel("01R").await.unwrap_err();
+    assert_eq!(e, super::NOT_ON_BUS_NOW);
+    b.begin_turn("ses_a");
+    let (sent, out) = stop(&mut f, &b, "ses_a", 2, &[], &[]).await;
+    assert!(
+        sent.is_empty(),
+        "a refused cancel was tried again: {sent:?}"
+    );
+    assert_eq!(out, Default::default());
+}
+
+/// #527: a cancel sent as another session (the member moved to another
+/// tab, whose model called `bus_cancel` on this tab's request) counts no
+/// try for the request's own session: its next stop, of a later turn,
+/// doesn't call off that earlier turn's request.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_sessions_cancel_counts_no_try() {
+    let mut f = Fake::start().await;
+    let b = f.member("ses_a").await;
+    b.begin_turn("ses_a");
+    headless_request(&mut f, &b, "01R").await;
+    move_to(&mut f, &b, "ses_b").await;
+    let cancelling = {
+        let b = b.clone();
+        tokio::spawn(async move { b.cancel("01R").await })
+    };
+    let l = f.line().await;
+    assert_eq!(l["reply_to"], "01R", "{l}");
+    lose(&mut f).await;
+    assert!(cancelling.await.unwrap().is_err());
+    move_to(&mut f, &b, "ses_a").await;
+    b.begin_turn("ses_a");
+    let (sent, out) = stop(&mut f, &b, "ses_a", 2, &[], &[]).await;
+    assert!(
+        sent.is_empty(),
+        "another session's cancel made a try: {sent:?}"
+    );
+    assert_eq!(out, Default::default());
+    assert_eq!(b.outstanding(), ["01R"]);
+}
+
+/// #527: an acknowledgement lost with the connection: the broker delivers
+/// the message again when the member joins again. It's a repeat here, so
+/// it isn't handled again, but it's acknowledged again, since it was
+/// dealt with. Before, the repeat was dropped and nothing acknowledged it
+/// while the process lived.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_whose_ack_was_lost_is_acked_when_it_comes_again() {
+    let mut f = Fake::start().await;
+    let b = f.member("ses_a").await;
+    let mut rx = b.incoming().unwrap();
+    f.deliver(&to_a("01P", Kind::Progress, Some("01R"))).await;
+    assert_eq!(next(&mut rx).await.id, "01P");
+    let acking = {
+        let b = b.clone();
+        tokio::spawn(async move { b.ack("01P").await })
+    };
+    let ack = f.line().await;
+    assert_eq!(
+        (ack["op"].as_str(), ack["id"].as_str()),
+        (Some("ack"), Some("01P"))
+    );
+    f.hang_up().await;
+    assert!(acking.await.unwrap().is_err(), "the ack was taken");
+    let hello = f.line().await;
+    assert_eq!(hello["op"], "hello", "{hello}");
+    assert!(matches!(b.ready(T).await, Joined::On(_)));
+    f.deliver(&to_a("01P", Kind::Progress, Some("01R"))).await;
+    let ack = f.line().await;
+    assert_eq!(
+        (ack["op"].as_str(), ack["id"].as_str()),
+        (Some("ack"), Some("01P")),
+        "the repeat wasn't acked: {ack}"
+    );
+    f.reply(&ack["rid"], true).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(rx.try_recv().is_err(), "the repeat was handled again");
+}
+
+/// #527: a repeat of a message not dealt with is never acknowledged: one
+/// still waiting (or running) stays a repeat, unacknowledged, and one
+/// handed back ([`Bus::forget`]) is taken again, unacknowledged, even if
+/// it was acknowledged before it was handed back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeat_of_a_message_not_dealt_with_isnt_acked() {
+    let mut f = Fake::start().await;
+    let b = f.member("ses_a").await;
+    let mut rx = b.incoming().unwrap();
+    f.deliver(&to_a("01W", Kind::Request, None)).await;
+    f.deliver(&to_a("01H", Kind::Response, Some("01R"))).await;
+    assert_eq!(next(&mut rx).await.id, "01W");
+    assert_eq!(next(&mut rx).await.id, "01H");
+    // Acknowledged, the acknowledgement lost, then handed back.
+    let acking = {
+        let b = b.clone();
+        tokio::spawn(async move { b.ack("01H").await })
+    };
+    assert_eq!(f.line().await["id"], "01H");
+    f.hang_up().await;
+    assert!(acking.await.unwrap().is_err());
+    b.forget("01H");
+    assert_eq!(f.line().await["op"], "hello");
+    assert!(matches!(b.ready(T).await, Joined::On(_)));
+    f.deliver(&to_a("01W", Kind::Request, None)).await;
+    f.deliver(&to_a("01H", Kind::Response, Some("01R"))).await;
+    assert_eq!(
+        next(&mut rx).await.id,
+        "01H",
+        "a message handed back wasn't taken"
+    );
+    assert!(
+        f.quiet(Duration::from_millis(500)).await,
+        "a repeat not dealt with was acked"
+    );
+    assert!(rx.try_recv().is_err(), "a repeat was handled again");
+}
+
+/// #527, with a real broker: a progress note whose acknowledgement didn't
+/// go (here refused unsent; a dropped connection does the same, as the
+/// stand-in broker's test shows) is delivered again by the broker, and
+/// acknowledged then, so it isn't left in the mailbox to start a turn in
+/// the next Telchar to open the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_whose_ack_failed_is_acked_when_the_broker_delivers_it_again() {
+    let w = World::new().await;
+    let a = w.session("ses_a", "Asker", "/p").await;
+    let b = w.session("ses_b", "Helper", "/p").await;
+    let mut a_in = a.incoming().unwrap();
+    let mut b_in = b.incoming().unwrap();
+    let sent = a.send("helper", Kind::Request, "q", None, 0).await.unwrap();
+    let q = sent[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(next(&mut b_in).await.id, q);
+    let note = b
+        .send("", Kind::Progress, "working", Some(&q), 0)
+        .await
+        .unwrap();
+    let note = note[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(next(&mut a_in).await.id, note);
+    let e = a.as_session("ses_elsewhere").ack(&note).await.unwrap_err();
+    assert_eq!(e, super::NOT_ON_BUS_NOW);
+    assert_eq!(a.message_state(&note).await.unwrap().state, "delivered");
+    a.redeliver().await;
+    let start = std::time::Instant::now();
+    loop {
+        let st = a.message_state(&note).await;
+        if st.as_ref().is_ok_and(|st| st.state == "acked") {
+            break;
+        }
+        assert!(
+            start.elapsed() < T,
+            "the note was never acknowledged: {st:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(a_in.try_recv().is_err(), "the note was handled again");
+}
+
+/// #527: a request whose answer and acknowledgement both didn't go is
+/// delivered again, and isn't acknowledged then: the broker leaves out an
+/// answered request (#518), so one it delivers again wasn't answered. It
+/// stays in the mailbox and comes again to the next member on its
+/// session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_delivered_again_isnt_acked_though_its_ack_was_tried() {
+    let w = World::new().await;
+    let a = w.session("ses_a", "Asker", "/p").await;
+    let b = w.session("ses_b", "Helper", "/p").await;
+    let mut b_in = b.incoming().unwrap();
+    let sent = a.send("helper", Kind::Request, "q", None, 0).await.unwrap();
+    let q = sent[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(next(&mut b_in).await.id, q);
+    let elsewhere = b.as_session("ses_elsewhere");
+    let e = elsewhere
+        .send("", Kind::Response, "done", Some(&q), 0)
+        .await
+        .unwrap_err();
+    assert_eq!(e, super::NOT_ON_BUS_NOW);
+    assert_eq!(elsewhere.ack(&q).await.unwrap_err(), super::NOT_ON_BUS_NOW);
+    b.redeliver().await;
+    // Anything the redelivery queued has gone by the time this answers.
+    b.peers().await.unwrap();
+    let st = a.message_state(&q).await.unwrap();
+    assert_eq!(
+        (st.state.as_str(), st.answered),
+        ("delivered", false),
+        "{st:?}"
+    );
+    assert!(b_in.try_recv().is_err(), "the request was handled again");
+    drop(b_in);
+    drop(b);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let b = w.session("ses_b", "Helper", "/p").await;
+    let mut b_in = b.incoming().unwrap();
+    assert_eq!(next(&mut b_in).await.id, q, "the request was lost");
 }
