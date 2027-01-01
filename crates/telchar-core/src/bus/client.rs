@@ -32,6 +32,9 @@ const SILENT_LIMIT: Duration = Duration::from_secs(30);
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 /// Message ids remembered to drop repeats.
 const SEEN: usize = 2048;
+/// How many times in all a request's cancel is sent before it's given up
+/// on ([`Bus::cancel`], #527).
+const CANCEL_TRIES: u32 = 3;
 
 /// Where a member is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,6 +133,11 @@ struct Inner {
     incoming_tx: mpsc::UnboundedSender<Message>,
     incoming_rx: Mutex<Option<mpsc::UnboundedReceiver<Message>>>,
     seen: Mutex<VecDeque<String>>,
+    /// Messages acknowledged here, or tried ([`Bus::ack`]), most recent
+    /// last: one the broker delivers again, its acknowledgement lost with
+    /// the connection, was dealt with, and is acknowledged again, never
+    /// handled again; but for a request ([`dispatch`], #527).
+    acked: Mutex<VecDeque<String>>,
     /// Messages a model's read took ([`Bus::wait`], [`Bus::read_inbox`]),
     /// most recent last: one may also be in [`Bus::incoming`], or in a
     /// queue fed by it, and must start no turn there (#407).
@@ -142,13 +150,24 @@ struct Inner {
     /// ([`Bus::claim`]): a headless agent leaves a reply to one for that
     /// session to read (#410).
     claims: Mutex<HashMap<String, String>>,
-    /// Requests this member sent headless agents, not yet answered, with
-    /// the session each went as and that session's turn it was sent in: a
-    /// stopped turn cancels its own (D101), never another session's
-    /// sharing this member (the UI's tabs, #520).
-    outstanding: Mutex<HashMap<String, (String, u64)>>,
+    /// Requests this member sent headless agents, not yet answered nor
+    /// called off: a stopped turn cancels its own (D101), never another
+    /// session's sharing this member (the UI's tabs, #520).
+    outstanding: Mutex<HashMap<String, Sent>>,
     /// Each session's turn running now, counted from its first.
     turns: Mutex<HashMap<String, u64>>,
+}
+
+/// A request this member sent a headless agent ([`Inner::outstanding`]).
+#[derive(Clone, Debug)]
+struct Sent {
+    /// The session it went as.
+    session: String,
+    /// That session's turn it was sent in.
+    turn: u64,
+    /// Cancels sent for it that the broker didn't take: its session's next
+    /// stop tries again, up to [`CANCEL_TRIES`] in all (#527).
+    tries: u32,
 }
 
 /// A call for the connection: the request, where its reply goes, when it
@@ -222,6 +241,7 @@ impl Bus {
             incoming_tx,
             incoming_rx: Mutex::new(Some(incoming_rx)),
             seen: Mutex::new(VecDeque::new()),
+            acked: Mutex::new(VecDeque::new()),
             taken: Mutex::new(VecDeque::new()),
             provisional: Mutex::new(HashMap::new()),
             claims: Mutex::new(HashMap::new()),
@@ -437,7 +457,14 @@ impl Bus {
             for s in &sent {
                 if s["kind"] == "headless" {
                     if let Some(id) = s["id"].as_str() {
-                        o.insert(id.to_string(), (from.clone(), turn));
+                        o.insert(
+                            id.to_string(),
+                            Sent {
+                                session: from.clone(),
+                                turn,
+                                tries: 0,
+                            },
+                        );
                     }
                 }
             }
@@ -490,7 +517,8 @@ impl Bus {
     }
 
     /// Those of [`Bus::outstanding`] that `session` sent during its turn
-    /// `turn` ([`Bus::turn_of`]).
+    /// `turn` ([`Bus::turn_of`]), and those it sent earlier whose cancel
+    /// the broker didn't take ([`Bus::cancel`]).
     pub fn outstanding_in(&self, session: &str, turn: u64) -> Vec<String> {
         let mut v: Vec<String> = self
             .inner
@@ -498,7 +526,7 @@ impl Bus {
             .lock()
             .unwrap()
             .iter()
-            .filter(|(_, (s, t))| s == session && *t == turn)
+            .filter(|(_, s)| s.session == session && (s.turn == turn || s.tries > 0))
             .map(|(id, _)| id.clone())
             .collect();
         v.sort();
@@ -506,30 +534,69 @@ impl Bus {
     }
 
     /// Call off request `id`, which this member sent: a headless agent
-    /// serving it stops, and one still waiting is dropped.
+    /// serving it stops, and one still waiting is dropped. It's forgotten
+    /// once the broker took the cancel ([`Bus::send`]), or answered. One
+    /// whose cancel didn't get through ([`unsent`]: not on the bus, no
+    /// answer, the connection lost), sent as the session that sent it,
+    /// stays, for that session's next stop to try again
+    /// ([`Bus::cancel_turn`]), up to [`CANCEL_TRIES`] in all; a response
+    /// to it meanwhile forgets it, and the broker refuses a cancel of a
+    /// request already answered. A refusal (by the broker, or here by
+    /// [`Bus::as_session`]) isn't tried again, and a cancel sent as
+    /// another session never counts for this one's (#527).
     pub async fn cancel(&self, id: &str) -> Result<(), String> {
-        self.inner.outstanding.lock().unwrap().remove(id);
-        self.send("", Kind::Cancel, "", Some(id), 0)
-            .await
-            .map(|_| ())
+        self.cancel_counted(id).await.map_err(|(e, _)| e)
+    }
+
+    /// [`Bus::cancel`], saying of a failure whether the request's next
+    /// stop tries again.
+    async fn cancel_counted(&self, id: &str) -> Result<(), (String, bool)> {
+        let from = match &self.only_as {
+            Some(s) => s.to_string(),
+            None => self.session(),
+        };
+        let Err(e) = self.send("", Kind::Cancel, "", Some(id), 0).await else {
+            return Ok(());
+        };
+        let mut again = false;
+        if unsent(&e) {
+            let mut o = self.inner.outstanding.lock().unwrap();
+            if let Some(s) = o.get_mut(id).filter(|s| s.session == from) {
+                s.tries += 1;
+                again = s.tries < CANCEL_TRIES;
+                if !again {
+                    o.remove(id);
+                }
+            }
+        }
+        Err((e, again))
     }
 
     /// Call off the requests in [`Bus::outstanding_in`] for `session`'s
-    /// turn `turn`: those cancelled. Other turns' go on, and other
-    /// sessions'. Each cancel goes only as `session`, the requests' sender
-    /// ([`Bus::as_session`]): the broker takes a cancel only from it, and
-    /// one made once the member has moved on is refused here, never sent
-    /// as another session (#520). A front end whose member moves queues
-    /// this before any move away from `session`.
+    /// turn `turn`, and `session`'s earlier ones whose cancel didn't get
+    /// through: those cancelled ([`Bus::call_off_turn`]).
     pub async fn cancel_turn(&self, session: &str, turn: u64) -> Vec<String> {
+        self.call_off_turn(session, turn).await.done
+    }
+
+    /// [`Bus::cancel_turn`], saying too which it couldn't call off. Other
+    /// turns' go on, and other sessions'. Each cancel goes only as
+    /// `session`, the requests' sender ([`Bus::as_session`]): the broker
+    /// takes a cancel only from it, and one made once the member has moved
+    /// on is refused here, never sent as another session (#520). A front
+    /// end whose member moves queues this before any move away from
+    /// `session`.
+    pub async fn call_off_turn(&self, session: &str, turn: u64) -> CallOff {
         let me = self.as_session(session);
-        let mut done = Vec::new();
+        let mut out = CallOff::default();
         for id in self.outstanding_in(session, turn) {
-            if me.cancel(&id).await.is_ok() {
-                done.push(id);
+            match me.cancel_counted(&id).await {
+                Ok(()) => out.done.push(id),
+                Err((_, true)) => out.again.push(id),
+                Err((_, false)) => out.failed.push(id),
             }
         }
-        done
+        out
     }
 
     /// Whether a model already read message `id` ([`Bus::wait`],
@@ -654,8 +721,12 @@ impl Bus {
         serde_json::from_value(v).map_err(|e| e.to_string())
     }
 
-    /// Mark a message handled.
+    /// Mark a message handled. It's remembered as dealt with, whether the
+    /// broker takes this or not: delivered again (the acknowledgement lost
+    /// with the connection), it's acknowledged again, not handled again
+    /// (#527).
     pub async fn ack(&self, id: &str) -> Result<(), String> {
+        remember_in(&self.inner.acked, id);
         self.call(Request::Ack { id: id.into() }).await.map(|_| ())
     }
 
@@ -723,6 +794,8 @@ impl Bus {
     /// it couldn't keep it for (#512).
     pub fn forget(&self, id: &str) {
         self.inner.seen.lock().unwrap().retain(|s| s != id);
+        // Handed back, it isn't dealt with, whatever was acknowledged.
+        self.inner.acked.lock().unwrap().retain(|s| s != id);
     }
 
     /// Have the broker hand over again what waits for this member's session,
@@ -862,6 +935,27 @@ pub struct InboxRead {
     pub others: usize,
 }
 
+/// What a stop called off ([`Bus::call_off_turn`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CallOff {
+    /// Called off.
+    pub done: Vec<String>,
+    /// Not called off: the cancel didn't get through, and the session's
+    /// next stop tries again.
+    pub again: Vec<String>,
+    /// Not called off, and not tried again.
+    pub failed: Vec<String>,
+}
+
+/// Whether call error `e` means the call didn't get through (not on the
+/// bus, no answer in time, the connection lost or stopped), not that it
+/// was refused.
+fn unsent(e: &str) -> bool {
+    e.starts_with("not on the bus")
+        || e.starts_with("the bus connection")
+        || e.starts_with("the bus didn't answer")
+}
+
 /// What [`Bus::update`] changes.
 #[derive(Clone, Debug, Default)]
 pub struct Change {
@@ -879,13 +973,19 @@ pub struct Change {
 
 /// Remember `id` as seen; false if it already was.
 fn remember(inner: &Inner, id: &str) -> bool {
-    let mut seen = inner.seen.lock().unwrap();
-    if seen.iter().any(|s| s == id) {
+    remember_in(&inner.seen, id)
+}
+
+/// Add `id` to `ids`, the most recent [`SEEN`] kept; false if it was
+/// there.
+fn remember_in(ids: &Mutex<VecDeque<String>>, id: &str) -> bool {
+    let mut ids = ids.lock().unwrap();
+    if ids.iter().any(|s| s == id) {
         return false;
     }
-    seen.push_back(id.to_string());
-    while seen.len() > SEEN {
-        seen.pop_front();
+    ids.push_back(id.to_string());
+    while ids.len() > SEEN {
+        ids.pop_front();
     }
     true
 }
@@ -933,8 +1033,25 @@ fn settled(inner: &Inner, m: &Message) {
     }
 }
 
-/// Give a delivered message to a waiter for it, else to `incoming`.
+/// Give a delivered message to a waiter for it, else to `incoming`. A
+/// repeat is dropped; one acknowledged here already ([`Bus::ack`]) is
+/// acknowledged again, since the broker delivers it again only when it
+/// didn't get that (#527). One still waiting or running here isn't
+/// acknowledged: it's acknowledged once dealt with. Nor is a request: the
+/// broker leaves out one that's answered (#518), so one it delivers again
+/// wasn't, whatever was acknowledged (its answer didn't get through), and
+/// it stays in the mailbox to come again.
 fn dispatch(inner: &Inner, m: Message) {
+    if m.kind != Kind::Request && inner.acked.lock().unwrap().iter().any(|a| *a == m.id) {
+        let (tx, _) = oneshot::channel();
+        let _ = inner.calls.send((
+            Request::Ack { id: m.id },
+            tx,
+            tokio::time::Instant::now(),
+            None,
+        ));
+        return;
+    }
     if !remember(inner, &m.id) {
         return;
     }

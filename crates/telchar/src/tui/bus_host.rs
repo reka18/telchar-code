@@ -15,6 +15,38 @@ use telchar_core::bus::{self, client, Joined, Kind, Message};
 use telchar_core::relayed;
 use telchar_core::session::Session;
 
+/// The notices for what a stop called off, and couldn't, of `whose`
+/// requests to headless agents; `again` when the session's next stop
+/// tries again those whose cancel didn't get through (#527).
+pub(super) fn call_off_lines(out: &client::CallOff, whose: &str, again: bool) -> Vec<String> {
+    let list = |ids: &[String]| {
+        format!(
+            "{whose} request{} to headless agents: {}",
+            if ids.len() == 1 { "" } else { "s" },
+            ids.join(", ")
+        )
+    };
+    let mut lines = Vec::new();
+    if !out.done.is_empty() {
+        lines.push(format!("⇄ cancelled {}", list(&out.done)));
+    }
+    let (retry, rest): (Vec<String>, Vec<String>) = if again {
+        (out.again.clone(), out.failed.clone())
+    } else {
+        (Vec::new(), [out.again.clone(), out.failed.clone()].concat())
+    };
+    if !retry.is_empty() {
+        lines.push(format!(
+            "⇄ couldn't call off {}; the next stop tries again",
+            list(&retry)
+        ));
+    }
+    if !rest.is_empty() {
+        lines.push(format!("⇄ couldn't call off {}", list(&rest)));
+    }
+    lines
+}
+
 /// The `/bus` help.
 pub const HELP: &str =
     "/bus — this session on the local bus: its name, the other sessions, and messages waiting
@@ -272,6 +304,39 @@ impl Runner {
         {
             let _ = tokio::time::timeout(JOB_DRAIN, gone).await;
         }
+    }
+
+    /// Call off the requests to headless agents that `session`'s running
+    /// turn sent, still unanswered, as its turn stops: an agent serving one
+    /// stops, and one still waiting is dropped. Earlier turns' go on
+    /// (D101), and other tabs', but for those whose cancel didn't get
+    /// through at an earlier stop (#527). The broker takes a cancel only
+    /// from the request's sender, so they go as `session`, in the UI's
+    /// queue for its member: ahead of any move away from it that the stop
+    /// lets go (#520). What was called off, and what couldn't be, is said
+    /// on `tx`, as `whose` requests; `again` when the session can stop
+    /// again (not a closed tab's), so a cancel that didn't get through is
+    /// tried at its next stop.
+    pub(super) fn bus_call_off_turn(
+        &self,
+        session: String,
+        tx: tokio::sync::mpsc::UnboundedSender<Ev>,
+        whose: &'static str,
+        again: bool,
+    ) {
+        let Some(b) = self.bus.clone() else { return };
+        if session.is_empty() {
+            return;
+        }
+        // The turn stopped now: another may begin before the queue gets
+        // to these, and its requests aren't this one's.
+        let turn = b.turn_of(&session);
+        self.bus_spawn(async move {
+            let out = b.call_off_turn(&session, turn).await;
+            for line in call_off_lines(&out, whose, again) {
+                let _ = tx.send(Ev::Notice(line));
+            }
+        });
     }
 
     /// Run `f`, a call the UI makes for its member, after every one before
@@ -1007,5 +1072,42 @@ mod help_tests {
         let u = unknown("share");
         assert!(u.contains("/bus has no \"share\" command"), "{u}");
         assert!(u.ends_with(HELP), "{u}");
+    }
+}
+
+#[cfg(test)]
+mod call_off_tests {
+    use super::call_off_lines;
+    use telchar_core::bus::client::CallOff;
+
+    fn v(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// #527: a stop says what it called off and what it couldn't; only a
+    /// tab that can stop again is told its next stop tries again.
+    #[test]
+    fn a_stop_says_what_it_couldnt_call_off() {
+        let out = CallOff {
+            done: v(&["01A"]),
+            again: v(&["01B", "01C"]),
+            failed: v(&["01D"]),
+        };
+        assert_eq!(
+            call_off_lines(&out, "this turn's", true),
+            [
+                "⇄ cancelled this turn's request to headless agents: 01A",
+                "⇄ couldn't call off this turn's requests to headless agents: 01B, 01C; the next stop tries again",
+                "⇄ couldn't call off this turn's request to headless agents: 01D",
+            ]
+        );
+        assert_eq!(
+            call_off_lines(&out, "the closed tab's", false),
+            [
+                "⇄ cancelled the closed tab's request to headless agents: 01A",
+                "⇄ couldn't call off the closed tab's requests to headless agents: 01B, 01C, 01D",
+            ]
+        );
+        assert!(call_off_lines(&CallOff::default(), "this turn's", true).is_empty());
     }
 }

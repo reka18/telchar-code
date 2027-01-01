@@ -261,11 +261,17 @@ can't send them with `bus_send`, and `bus_wait` never returns them.
   agent stops serving it and withdraws an open ask
   ([details](headless-agents.md#calling-a-request-off)). A session sends
   one when its model calls `bus_cancel`, and, when you stop a turn (Esc
-  or Ctrl-C), for each request to a headless agent that turn sent and
-  that's still unanswered, even when you switch to another tab at once
-  or the turn ran in a tab not shown (#520); earlier turns' requests and
-  other tabs' go on, and a
-  `bus_wait` timing out calls nothing off. The UI sends a cancel only for
+  or Ctrl-C) or close the tab it runs in, for each request to a headless
+  agent that turn sent and that's still unanswered, even when you switch
+  to another tab at once or the turn ran in a tab not shown (#520,
+  #527); earlier turns' requests and other tabs' go on, and a
+  `bus_wait` timing out calls nothing off. Quitting Telchar calls
+  nothing off: the agents' answers wait in the mailbox, and come when
+  the session is open again. A cancel that doesn't get through (the
+  broker gone for a moment, say) keeps its request on the list: the
+  tab's next stop tries it again, up to three tries in all, unless it's
+  been answered meanwhile. One the bus refuses isn't tried again. The
+  tab says which requests it couldn't call off (#527). The UI sends a cancel only for
   requests to headless agents. A session that isn't one (the interactive
   UI) and gets a cancel drops the request if it's still waiting to start,
   and stops a turn already serving it, in whichever tab runs it, as a
@@ -388,7 +394,14 @@ Delivery is at least once: a session that crashes, or closes, before it
 answers a request gets it again. One that answered it doesn't, even if it
 closed before it could mark the request handled, and neither does one whose
 sender called it off (#518). A session acts on each message once, however
-often it arrives.
+often it arrives. A response, note, ask, answer or cancel it dealt with
+whose acknowledgement was lost with its connection comes again when it
+joins again: it's acknowledged then, not acted on again, so it doesn't
+wait in the mailbox for the next Telchar to open the session (#527). A
+request isn't: one that comes again wasn't answered (its answer didn't
+get through either), so it stays in the mailbox and comes again with
+the session. One still waiting, running, or handed back isn't
+acknowledged until it's dealt with.
 
 ## Security
 

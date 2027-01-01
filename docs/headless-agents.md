@@ -1362,7 +1362,8 @@ turn at its first step.
 
 A session calls off a request it sent an agent when its model calls
 `bus_cancel` for it, or when you stop the turn that sent it (Esc or
-Ctrl-C) while it's unanswered. Requests from earlier turns go on, since
+Ctrl-C), or close the tab that turn runs in, while it's unanswered.
+Quitting Telchar calls nothing off. Requests from earlier turns go on, since
 they may be meant to run in the background, and a `bus_wait` that times
 out calls nothing off (it only means no answer yet). The agent then:
 
