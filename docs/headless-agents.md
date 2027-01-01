@@ -1178,14 +1178,32 @@ the request**, over the local bus, and its user answers it:
   ([permissions](permissions.md#auto-mode),
   [#487](https://github.com/reka18/telchar-code/issues/487)).
 
-  **Each call the classifier allows gets a line too,** so the log says
-  who allowed it: the tool, the classifier's model and the call as the
-  check was shown it, redacted and cut as above, such as `shell allowed
-  by auto mode · judge/small · "$ cargo publish --dry-run"`. A call that
-  your rules or the fast path allow (reads, and edits inside the
+  **Each check the classifier allows gets a line too,** so the log says
+  who allowed what: the tool, the classifier's model and the call as the
+  check was shown it, such as `shell allowed by auto mode · judge/small ·
+  "$ cargo publish --dry-run"`. It's written as the check decides,
+  before the call starts, so a long command shows at once and one that
+  stops the agent still shows; Code Mode's inner calls get theirs the
+  same way, and every line keeps the order the checks ended in, blocks
+  included. One call can need more than one check (a command that also
+  reaches outside the project, say), and a later one can still block it:
+  the line says that check allowed it, not that the call ran. A call
+  that your rules or the fast path allow (reads, and edits inside the
   project) gets none, as the classifier wasn't asked. Terminal sessions
   show nothing for it
   ([#471](https://github.com/reka18/telchar-code/issues/471)).
+
+  The call is redacted and cut as the reason above is: the classifier
+  provider's key and header values, secret-shaped text, and credentials
+  written into the command (a URL's `user:password@`, an `x-api-key`,
+  `api-key`, `x-auth-token` or `private-token` header's value, curl's
+  `-u user:password`, the value after a `--password`, `--token`,
+  `--secret` or `--api-key` style flag). Redaction goes by shape, so
+  **the log holds the commands themselves**, and a secret that looks
+  like ordinary text stays in it. `agent.log` is in the agent's folder,
+  which Telchar makes readable by you alone (`0700`, inside Telchar's
+  own data folder, also `0700`); the administrator (root) can still
+  read it, and so can anything running as you.
 
   **Its reply to the request it serves isn't checked**
   ([D113, amended](decisions/d113.md#amendment-2026-12-22-a-relayed-turns-own-reply-isnt-classified)).

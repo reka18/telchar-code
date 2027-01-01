@@ -1138,7 +1138,8 @@ async fn an_auto_mode_agents_log_says_why_a_check_had_no_answer() {
 
 /// #471 and #487: an auto mode agent's log gets one line for the call its
 /// classifier allowed, naming the classifier's model and the call,
-/// secret-shaped text redacted; nothing for the read the fast path
+/// secret-shaped text redacted, written before the call runs (the command
+/// itself finds it in the log); nothing for the read the fast path
 /// allowed. A check the provider's safety filter refused is blocked, its
 /// notice and why logged, and the model is told it isn't about the
 /// action.
@@ -1147,7 +1148,11 @@ async fn an_auto_mode_agents_log_shows_allowed_calls_and_filtered_checks() {
     let e = Env::new();
     let root = e.data.join("telchar/agents");
     let token = format!("ghp_{}", "q".repeat(36));
-    let allowed_cmd = format!("touch allowed.txt && echo {token}");
+    // The agent's log is a file in its workspace here, so the command can
+    // look: it makes allowed.txt only if the line is there already.
+    let allowed_cmd = format!(
+        "grep -q 'shell allowed by auto mode' agent-out.log && touch allowed.txt && echo {token}"
+    );
     let m = Model::start(
         Script::new()
             .titled("Worker")
@@ -1217,7 +1222,12 @@ async fn an_auto_mode_agents_log_shows_allowed_calls_and_filtered_checks() {
     let auth = telchar::core::home::auth_file(&layout.home());
     telchar::core::auth::set_in(&auth, "fake", "test-key").unwrap();
 
-    let child = e.command(&["__agent", "worker"]).spawn().unwrap();
+    let log_path = layout.workspace().join("agent-out.log");
+    let child = e
+        .command(&["__agent", "worker"])
+        .stderr(std::fs::File::create(&log_path).unwrap())
+        .spawn()
+        .unwrap();
     let pid = child.id().unwrap() as i32;
     let fg = member(&e, "ses_fg", Some(SessionKind::Interactive)).await;
     let start = Instant::now();
@@ -1233,9 +1243,15 @@ async fn an_auto_mode_agents_log_shows_allowed_calls_and_filtered_checks() {
     }
     let r = ask(&fg, "Touch them").await;
     unsafe { kill(pid, 15) };
-    let out = crate::harness::finish(child).await;
+    let mut out = crate::harness::finish(child).await;
+    out.stderr = std::fs::read_to_string(&log_path).unwrap();
     assert_eq!(r, "Done.", "{}", out.both());
-    assert!(layout.workspace().join("allowed.txt").exists());
+    // The line was in the log before the command ran.
+    assert!(
+        layout.workspace().join("allowed.txt").exists(),
+        "{}",
+        out.both()
+    );
     assert!(!layout.workspace().join("filtered.txt").exists());
     // Each check asked once: a refusal isn't asked again.
     assert_eq!(m.by("allow").len(), 1, "{}", out.both());
@@ -1250,7 +1266,7 @@ async fn an_auto_mode_agents_log_shows_allowed_calls_and_filtered_checks() {
     let line = allowed[0];
     assert!(
         line.starts_with(
-            "telchar: shell allowed by auto mode · fake/m · \"$ touch allowed.txt && echo "
+            "telchar: shell allowed by auto mode · fake/m · \"$ grep -q 'shell allowed by auto mode' agent-out.log && touch allowed.txt && echo "
         ),
         "{line}"
     );
@@ -1267,7 +1283,7 @@ async fn an_auto_mode_agents_log_shows_allowed_calls_and_filtered_checks() {
     );
     assert!(
         out.stderr.contains(&format!(
-            "Why auto mode's check had no usable answer: {}",
+            "Auto mode's check wasn't answered: {}",
             telchar::core::auto_mode::REFUSED_WHY
         )),
         "{}",

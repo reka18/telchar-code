@@ -22,7 +22,7 @@
 //!   (#482), and a stopped turn ends the wait at once ([`stop_checks`]).
 //!   A check the provider's own safety filter refused blocks too, but
 //!   isn't a block: the model is told it isn't about the action (#487).
-//!   A call it allows is noted for a headless agent's log (#471).
+//!   A call it allows is written to a headless agent's log at once (#471).
 //! - **The fallback** ([`State`]): 3 blocks in a row or 20 in the session
 //!   pause auto mode, and the next such call asks a person; approving one
 //!   resumes it. Refused checks count apart: 3 in a row pause it too
@@ -1775,6 +1775,18 @@ pub fn why_line(why: &str) -> String {
     format!("Why auto mode's check had no usable answer: {why}")
 }
 
+/// The line saying why for notice `n`, when it has a why: a check the
+/// provider's safety filter refused wasn't answered at all (#487); any
+/// other had no usable answer ([`why_line`]).
+pub fn why_line_of(n: &Notice) -> Option<String> {
+    let why = n.why.as_deref()?;
+    Some(if n.text == REFUSED_NOTICE {
+        format!("Auto mode's check wasn't answered: {why}")
+    } else {
+        why_line(why)
+    })
+}
+
 /// How the reason for a check the provider's safety filter refused begins
 /// (#487).
 pub const REFUSED_WHY: &str = "the provider's safety filter refused the check's request";
@@ -1825,8 +1837,11 @@ pub const COUNTDOWN: Duration = Duration::from_secs(120);
 #[derive(Default)]
 pub struct State {
     counts: Mutex<Counts>,
-    /// Notices, and calls the classifier allowed, not shown yet, in order.
-    notices: Mutex<Vec<Note>>,
+    /// Notices not shown yet.
+    notices: Mutex<Vec<Notice>>,
+    /// Where a headless agent's log takes auto mode's lines as they
+    /// happen ([`State::log_to`]).
+    log: Mutex<Option<LogLine>>,
     /// The classifier's usage not counted in the session yet.
     usage: Mutex<telchar_ai::Usage>,
     /// Checks made, for the usage line.
@@ -1887,11 +1902,19 @@ impl State {
         c.refused = 0;
     }
 
-    /// A block: `true` when it paused auto mode. The classifier answered,
-    /// so the refusals in a row start again.
+    /// The classifier gave a verdict (allow or block): the conversation
+    /// gets through the filter again, so the refusals in a row start
+    /// again (#487). A timeout or an answer with no verdict says nothing
+    /// about that and leaves them.
+    fn answered(&self) {
+        self.counts.lock().unwrap().refused = 0;
+    }
+
+    /// A block: `true` when it paused auto mode. A block with a verdict
+    /// starts the refusals in a row again ([`State::answered`]); one with
+    /// no usable answer doesn't.
     fn blocked(&self) -> bool {
         let mut c = self.counts.lock().unwrap();
-        c.refused = 0;
         c.in_a_row += 1;
         c.total += 1;
         let pause = !c.paused && (c.in_a_row >= IN_A_ROW || c.total >= IN_TOTAL);
@@ -1933,15 +1956,38 @@ impl State {
         });
     }
 
-    /// Add `n` to show with the next ones.
+    /// Add `n` to show with the next ones, and write its lines to the
+    /// log at once when there is one ([`State::log_to`]).
     pub fn push(&self, n: Notice) {
-        self.notices.lock().unwrap().push(Note::Notice(n));
+        if let Some(log) = self.log() {
+            log(&n.text);
+            if let Some(line) = why_line_of(&n) {
+                log(&line);
+            }
+        }
+        self.notices.lock().unwrap().push(n);
     }
 
-    /// Note a call the classifier allowed ([`allowed_line`]), for a
-    /// headless agent's log (#471).
-    pub fn push_allowed(&self, line: String) {
-        self.notices.lock().unwrap().push(Note::Allowed(line));
+    /// A check allowed a call (#471): its line ([`allowed_line`]) goes to
+    /// the log at once, before the call runs. Nothing shows it anywhere
+    /// else.
+    pub fn allowed_line(&self, line: &str) {
+        if let Some(log) = self.log() {
+            log(line);
+        }
+    }
+
+    /// Write auto mode's lines to `log` as they happen, from now on: each
+    /// notice's text and why ([`State::push`]) and each check that
+    /// allowed a call ([`State::allowed_line`]). A headless agent's log
+    /// (#471), so a line is there before the call it's about runs, in the
+    /// order the checks ended. `None` stops it.
+    pub fn log_to(&self, log: Option<LogLine>) {
+        *self.log.lock().unwrap() = log;
+    }
+
+    fn log(&self) -> Option<LogLine> {
+        self.log.lock().unwrap().clone()
     }
 
     /// The notices' texts to show, once each (taking them).
@@ -1949,21 +1995,8 @@ impl State {
         self.take_all().into_iter().map(|n| n.text).collect()
     }
 
-    /// The notices to show, once each, with what each block was (taking
-    /// the calls allowed too, without them).
+    /// The notices to show, once each, with what each block was.
     pub fn take_all(&self) -> Vec<Notice> {
-        self.take_notes()
-            .into_iter()
-            .filter_map(|n| match n {
-                Note::Notice(n) => Some(n),
-                Note::Allowed(_) => None,
-            })
-            .collect()
-    }
-
-    /// The notices and the calls the classifier allowed, in order, once
-    /// each.
-    pub fn take_notes(&self) -> Vec<Note> {
         std::mem::take(&mut *self.notices.lock().unwrap())
     }
 
@@ -1973,14 +2006,8 @@ impl State {
     }
 }
 
-/// What auto mode has to say after a check: a notice, or a call the
-/// classifier allowed, which only a headless agent's log shows (#471).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Note {
-    Notice(Notice),
-    /// [`allowed_line`]'s line.
-    Allowed(String),
-}
+/// Where auto mode's lines go as they happen ([`State::log_to`]).
+pub type LogLine = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// A notice auto mode leaves in the transcript (D113): its text, and for
 /// a block what was blocked, which phones get apart as an `auto_blocked`
@@ -2155,8 +2182,8 @@ pub fn block_message(rule: &str, reason: &str) -> String {
 
 /// The notice when checks the provider's safety filter refused paused
 /// auto mode (#487).
-pub fn refused_paused_notice(refused: u32) -> String {
-    format!("Auto mode paused after {refused} checks in a row refused by a safety check separate from auto mode: actions are asked about until you approve one")
+pub fn refused_paused_notice() -> String {
+    format!("Auto mode paused after {REFUSED_IN_A_ROW} checks in a row refused by a safety check separate from auto mode: actions are asked about until you approve one")
 }
 
 /// The notice when blocks paused auto mode.
@@ -2645,7 +2672,8 @@ impl Judge {
     /// fallback; a check the provider's safety filter refused blocks with
     /// a notice of its own and counts only toward [`REFUSED_IN_A_ROW`]
     /// (#487); a check the stopped turn ended runs nothing and counts for
-    /// nothing. An allow is noted ([`State::push_allowed`], #471).
+    /// nothing. An allow is logged before the call runs
+    /// ([`State::allowed_line`], #471).
     pub fn decide(&self, req: &Request) -> Decision {
         let state = &self.shared.state;
         if state.paused() {
@@ -2673,7 +2701,7 @@ impl Judge {
         let (notice, message) = match found {
             Ok(Verdict::Allow) => {
                 state.allowed();
-                state.push_allowed(allowed_line(
+                state.allowed_line(&allowed_line(
                     &tool,
                     &self.shared.spec,
                     &call_text(req),
@@ -2691,15 +2719,18 @@ impl Judge {
                     why: Some(why),
                 });
                 if state.refused() {
-                    state.push_notice(refused_paused_notice(state.refusals()));
+                    state.push_notice(refused_paused_notice());
                 }
                 return Decision::Block(REFUSED_MODEL.to_string());
             }
             Ok(Verdict::Block { rule, reason }) => (
-                Notice {
-                    text: block_notice(&tool, &rule),
-                    blocked: Some(Blocked::new(&tool, Some(&rule), &reason)),
-                    why: None,
+                {
+                    state.answered();
+                    Notice {
+                        text: block_notice(&tool, &rule),
+                        blocked: Some(Blocked::new(&tool, Some(&rule), &reason)),
+                        why: None,
+                    }
                 },
                 block_message(&rule, &reason),
             ),

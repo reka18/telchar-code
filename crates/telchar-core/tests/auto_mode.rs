@@ -26,6 +26,17 @@ async fn world(extra: serde_json::Value) -> T {
     .await
 }
 
+/// Auto mode's lines for `t`'s session as a headless agent's log gets
+/// them, as they happen (#471).
+fn logged(t: &T) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+    let out: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let o = out.clone();
+    telchar_core::auto_mode::state(&t.s.id).log_to(Some(std::sync::Arc::new(move |l: &str| {
+        o.lock().unwrap().push(l.into())
+    })));
+    out
+}
+
 async fn auto_world() -> T {
     let mut t = world(json!({"autoMode": {"model": "fake/m"}})).await;
     assert_eq!(t.s.auto_unavailable(), None);
@@ -73,13 +84,14 @@ async fn the_classifier_allows_and_never_sees_a_tools_result() {
     );
 }
 
-/// #471: a call the classifier allowed reaches the sink as a line of its
-/// own, naming the classifier's model and the call; the fast path's read
-/// and a blocked call get none, and the notices a terminal shows carry
-/// nothing for it.
+/// #471: a call the classifier allowed gets a log line of its own, naming
+/// the classifier's model and the call, before the call runs; the fast
+/// path's read and a blocked call get none, and the notices a terminal
+/// shows carry nothing for it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_call_the_classifier_allowed_reaches_the_sink_as_a_line_of_its_own() {
+async fn a_call_the_classifier_allowed_is_logged_before_it_runs() {
     let mut t = auto_world().await;
+    let log = logged(&t);
     std::fs::write(t.path("notes.txt"), "n").unwrap();
     t.push([
         call("r1", "read", json!({"path": "notes.txt"})),
@@ -93,8 +105,13 @@ async fn a_call_the_classifier_allowed_reaches_the_sink_as_a_line_of_its_own() {
     assert!(t.path("made-by-auto").exists());
     assert!(!t.path("should-not-exist").exists());
     let seen = t.seen.lock().unwrap();
-    assert_eq!(seen.allowed.len(), 1, "{:?}", seen.allowed);
-    let line = &seen.allowed[0];
+    let log = log.lock().unwrap().clone();
+    let allowed: Vec<&String> = log.iter().filter(|l| l.contains(" allowed by ")).collect();
+    assert_eq!(allowed.len(), 1, "{log:?}");
+    let line = allowed[0];
+    // Before the block's notice: in the order the checks ended.
+    let at = |s: &str| log.iter().position(|l| l.starts_with(s)).unwrap();
+    assert!(at("shell allowed") < at("shell blocked"), "{log:?}");
     assert!(
         line.starts_with("shell allowed by auto mode · fake/m · \""),
         "{line}"
@@ -111,10 +128,11 @@ async fn a_call_the_classifier_allowed_reaches_the_sink_as_a_line_of_its_own() {
 }
 
 /// #471: a subagent's call the classifier allowed reaches the session's
-/// sink too.
+/// log too.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_subagents_allowed_call_reaches_the_sessions_sink() {
+async fn a_subagents_allowed_call_reaches_the_sessions_log() {
     let mut t = auto_world().await;
+    let log = logged(&t);
     t.push([
         spawn("Make it"),
         text(ALLOW),
@@ -126,13 +144,11 @@ async fn a_subagents_allowed_call_reaches_the_sessions_sink() {
     ]);
     t.prompt("make it").await.unwrap();
     assert!(t.path("child-made").exists());
-    let seen = t.seen.lock().unwrap();
+    let log = log.lock().unwrap();
     assert!(
-        seen.allowed
-            .iter()
+        log.iter()
             .any(|l| l.starts_with("shell allowed by auto mode") && l.contains("touch child-made")),
-        "{:?}",
-        seen.allowed
+        "{log:?}"
     );
 }
 
@@ -142,6 +158,7 @@ async fn a_subagents_allowed_call_reaches_the_sessions_sink() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_check_the_providers_filter_refused_blocks_but_isnt_a_block() {
     let mut t = auto_world().await;
+    let log = logged(&t);
     t.push([
         call("s1", "shell", json!({"command": "touch should-not-exist"})),
         finish("content_filter", ""),
@@ -161,7 +178,13 @@ async fn a_check_the_providers_filter_refused_blocks_but_isnt_a_block() {
     let (_, out, is_error) = seen.tools.last().unwrap().clone();
     assert!(is_error);
     assert_eq!(out, telchar_core::auto_mode::REFUSED_MODEL);
-    assert!(seen.allowed.is_empty());
+    let log = log.lock().unwrap();
+    assert!(!log.iter().any(|l| l.contains(" allowed by ")), "{log:?}");
+    assert!(
+        log.iter()
+            .any(|l| l.starts_with("Auto mode's check wasn't answered: ")),
+        "{log:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

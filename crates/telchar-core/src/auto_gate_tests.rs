@@ -1906,6 +1906,7 @@ const REFUSED: Step = Step::Fail(am::FailKind::Refused);
 fn a_refused_check_blocks_with_its_own_words_and_counts_nothing() {
     let c = Script::new(&[REFUSED]);
     let j = scripted(c.clone(), Arc::default());
+    let log = logged(&j.state());
     let d = j.decide(&shell("git push"));
     assert_eq!(d, am::Decision::Block(am::REFUSED_MODEL.into()));
     assert_eq!(c.attempts(), 1, "a refusal is never asked again");
@@ -1919,8 +1920,19 @@ fn a_refused_check_blocks_with_its_own_words_and_counts_nothing() {
     assert_eq!(b.rule, None);
     assert_eq!(b.reason, am::REFUSED_REASON);
     assert_eq!(n[0].why.as_deref(), Some("Refused failure"));
-    // No allow was noted for the log.
-    assert!(j.state().take_notes().is_empty());
+    // The log got the notice and why, in words that fit a refusal, and
+    // no allow.
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+            am::REFUSED_NOTICE.to_string(),
+            "Auto mode's check wasn't answered: Refused failure".to_string()
+        ]
+    );
+    assert_eq!(
+        am::why_line_of(&n[0]).as_deref(),
+        Some("Auto mode's check wasn't answered: Refused failure")
+    );
 }
 
 /// What the model is told: as Claude Code, not a judgment on the action
@@ -2010,11 +2022,7 @@ fn three_refusals_in_a_row_pause_auto_mode_and_an_answer_starts_them_again() {
     assert!(j.state().paused());
     assert_eq!(j.state().blocks(), (0, 0));
     let n = j.state().take_notices();
-    assert_eq!(
-        n.last().unwrap(),
-        &am::refused_paused_notice(am::REFUSED_IN_A_ROW),
-        "{n:?}"
-    );
+    assert_eq!(n.last().unwrap(), &am::refused_paused_notice(), "{n:?}");
     // Paused: a person is asked, counting down, and the classifier isn't.
     let _ = g.assert(&shell("git push"));
     assert_eq!(c.attempts(), 3);
@@ -2103,6 +2111,7 @@ fn the_real_classifier_tells_a_content_refusal_from_other_failures() {
         let (base, server) = openai_server(vec![(status, body.clone())]);
         let c = classifier_at(&base, serde_json::json!({"glm": {}}));
         let j = real_judge(c, Arc::default());
+        let log = logged(&j.state());
         assert_eq!(
             j.decide(&shell("ls")),
             am::Decision::Block(am::REFUSED_MODEL.into()),
@@ -2114,7 +2123,9 @@ fn the_real_classifier_tells_a_content_refusal_from_other_failures() {
         let why = n[0].why.as_deref().unwrap();
         assert!(why.starts_with(am::REFUSED_WHY), "{why}");
         assert!(!why.contains("gw-secret-key"), "{why}");
-        assert!(j.state().take_notes().is_empty(), "no allow noted");
+        let log = log.lock().unwrap();
+        assert!(!log.iter().any(|l| l.contains("allowed by")), "{log:?}");
+        assert!(!log.iter().any(|l| l.contains("gw-secret-key")), "{log:?}");
     }
     // A block written before the filter stopped the answer stands.
     let (base, server) = openai_server(vec![(200, filtered(Some(BLOCK)))]);
@@ -2181,62 +2192,98 @@ fn the_real_classifier_tells_a_content_refusal_from_other_failures() {
     server.join().unwrap();
 }
 
-// --- #471: a call the classifier allowed is noted for the log ---
+// --- #471: a call the classifier allowed is logged at once ---
 
-fn allowed_lines(s: &State) -> Vec<String> {
-    s.take_notes()
-        .into_iter()
-        .filter_map(|n| match n {
-            am::Note::Allowed(l) => Some(l),
-            am::Note::Notice(_) => None,
-        })
-        .collect()
+/// The lines `s` writes to a log from now on.
+fn logged(s: &State) -> Arc<Mutex<Vec<String>>> {
+    let out: Arc<Mutex<Vec<String>>> = Arc::default();
+    let o = out.clone();
+    s.log_to(Some(Arc::new(move |l: &str| {
+        o.lock().unwrap().push(l.into())
+    })));
+    out
 }
 
-/// One line per call the classifier allowed, naming the classifier's
-/// model and the call; none for a block, and none in the notices a
-/// terminal shows.
+/// One line per check that allowed a call, naming the classifier's model
+/// and the call, written when the check decides: before the gate lets
+/// the call run. None for a block, and none in the notices a terminal
+/// shows; with no log, nothing is kept.
 #[test]
-fn a_call_the_classifier_allowed_is_noted_with_its_model() {
+fn a_call_the_classifier_allowed_is_logged_when_the_check_decides() {
     let c = Answer::new(ALLOW);
     let (g, judge) = gate_with(base_rules(), c.clone(), Arc::default());
+    let log = logged(&judge.state());
     assert!(g.assert(&shell("git push")).is_ok());
     assert_eq!(c.checks(), 1);
-    let notes = judge.state().take_notes();
     assert_eq!(
-        notes,
-        vec![am::Note::Allowed(
-            "shell allowed by auto mode · fake/m · \"$ git push\"".into()
-        )]
+        *log.lock().unwrap(),
+        vec!["shell allowed by auto mode · fake/m · \"$ git push\"".to_string()]
     );
-    // What a terminal takes shows nothing for it.
-    assert!(g.assert(&shell("git push")).is_ok());
     assert!(judge.state().take_notices().is_empty());
-    assert!(judge.state().take_notes().is_empty(), "taken with them");
+    judge.state().log_to(None);
+    assert!(g.assert(&shell("git push")).is_ok());
+    assert_eq!(log.lock().unwrap().len(), 1, "no log, no line");
+    assert!(judge.state().take_notices().is_empty());
 
     let c = Answer::new(BLOCK);
     let (g, judge) = gate_with(base_rules(), c, Arc::default());
+    let log = logged(&judge.state());
     assert!(g.assert(&shell("git push")).is_err());
-    assert!(allowed_lines(&judge.state()).is_empty());
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec!["shell blocked by auto mode · Test rule".to_string()]
+    );
+}
+
+/// The log's lines keep the order the checks ended in: a block, then an
+/// allow, then a check with no answer and why, then the pause.
+#[test]
+fn the_logs_lines_keep_the_checks_order() {
+    let c = Script::new(&[
+        Step::Answer(BLOCK),
+        Step::Answer(ALLOW),
+        FINAL,
+        Step::Answer(BLOCK),
+        Step::Answer(BLOCK),
+    ]);
+    let j = scripted(c, Arc::default());
+    let log = logged(&j.state());
+    for cmd in ["rm a", "ls", "curl x", "rm b", "rm c"] {
+        let _ = j.decide(&shell(cmd));
+    }
+    let log = log.lock().unwrap().clone();
+    assert_eq!(
+        log,
+        vec![
+            "shell blocked by auto mode · Test rule".to_string(),
+            "shell allowed by auto mode · fake/m · \"$ ls\"".to_string(),
+            am::NO_VERDICT.to_string(),
+            am::why_line("Final failure"),
+            "shell blocked by auto mode · Test rule".to_string(),
+            "shell blocked by auto mode · Test rule".to_string(),
+            am::paused_notice(3, 4),
+        ]
+    );
 }
 
 /// Nothing for a call a rule or the fast path allowed: the classifier
 /// wasn't asked.
 #[test]
-fn nothing_is_noted_for_a_call_rules_or_the_fast_path_allowed() {
+fn nothing_is_logged_for_a_call_rules_or_the_fast_path_allowed() {
     let c = Answer::new(ALLOW);
     let (g, judge) = gate_with(
         rules_with(&[("shell", "git status", Effect::Allow)]),
         c.clone(),
         Arc::default(),
     );
+    let log = logged(&judge.state());
     assert!(g.assert(&shell("git status")).is_ok());
     let inside = std::env::temp_dir().join("notes.txt");
     assert!(g
         .assert(&request("read", &inside.display().to_string()))
         .is_ok());
     assert_eq!(c.checks(), 0);
-    assert!(judge.state().take_notes().is_empty());
+    assert!(log.lock().unwrap().is_empty());
 }
 
 /// The call in the line is redacted and cut as the reason for a check
@@ -2261,20 +2308,29 @@ fn the_allowed_line_redacts_and_cuts_the_call() {
         None,
     );
     let cmd = format!(
-        "curl -H 'x-key: judge-key-0123456789' https://example.invalid\necho sk-ant-api03-{} ghp_{}\u{202e}{}",
+        "curl -H 'x-key: judge-key-0123456789' https://example.invalid\necho sk-ant-api03-{} ghp_{} && git clone https://deploy:Pw9x7Qz2Lm4@git.example.invalid/r && curl -H 'x-api-key: kq81Zr5tYw3Vn' -u admin:Up8Vw2Rt6 x && tool --token tk9Zr5tYw3Vn\u{202e}{}",
         "A".repeat(40),
         "b".repeat(36),
         "z".repeat(2000)
     );
+    let log = logged(&j.state());
     assert_eq!(j.decide(&shell(&cmd)), am::Decision::Allow);
-    let lines = allowed_lines(&j.state());
+    let lines = log.lock().unwrap().clone();
     assert_eq!(lines.len(), 1);
     let l = &lines[0];
     assert!(
         l.starts_with("shell allowed by auto mode · judge/small · \"$ curl"),
         "{l}"
     );
-    for secret in ["judge-key-0123456789", "sk-ant-api03-AAAA", "ghp_bbbb"] {
+    for secret in [
+        "judge-key-0123456789",
+        "sk-ant-api03-AAAA",
+        "ghp_bbbb",
+        "Pw9x7Qz2Lm4",
+        "kq81Zr5tYw3Vn",
+        "Up8Vw2Rt6",
+        "tk9Zr5tYw3Vn",
+    ] {
         assert!(!l.contains(secret), "{secret}: {l}");
     }
     assert!(l.contains("[redacted"), "{l}");
@@ -2304,4 +2360,86 @@ fn a_refusal_shows_the_classifier_isnt_down() {
     assert_eq!(c.attempts(), 3);
     assert_eq!(j.decide(&shell("git push")), am::Decision::Allow);
     assert_eq!(c.attempts(), 5);
+}
+
+/// Only a verdict starts the refusals in a row again: refusals between a
+/// timeout and an answer with no verdict still reach the bound.
+#[test]
+fn refusals_mixed_with_timeouts_and_unusable_answers_still_pause() {
+    let c = Script::new(&[
+        REFUSED,
+        TIMED_OUT,
+        TIMED_OUT,
+        REFUSED,
+        Step::Answer("not json"),
+        REFUSED,
+    ]);
+    let j = scripted(c, Arc::default());
+    for _ in 0..3 {
+        let _ = j.decide(&shell("git push"));
+    }
+    assert_eq!(j.state().refusals(), 2);
+    let _ = j.decide(&shell("git push"));
+    assert_eq!(j.state().refusals(), 2, "no verdict leaves them");
+    assert!(!j.state().paused());
+    let _ = j.decide(&shell("git push"));
+    assert!(j.state().paused(), "the third refusal pauses");
+    assert_eq!(j.state().blocks(), (2, 2), "two blocks with no answer");
+    assert!(j
+        .state()
+        .take_notices()
+        .contains(&am::refused_paused_notice()));
+}
+
+/// #487 on Gemini, through the real classifier: a prompt the safety
+/// filter blocked (`promptFeedback.blockReason`) is a refusal, asked
+/// once; a Gemini answer is read as before.
+#[test]
+fn a_gemini_blocked_prompt_is_a_refusal_through_the_real_classifier() {
+    let blocked = format!(
+        "data: {}\n\n",
+        serde_json::json!({"promptFeedback": {"blockReason": "SAFETY"},
+            "usageMetadata": {"promptTokenCount": 9}})
+    );
+    let allowed = format!(
+        "data: {}\n\n",
+        serde_json::json!({"candidates": [{"content": {"role": "model",
+            "parts": [{"text": ALLOW}]}, "finishReason": "STOP"}]})
+    );
+    let (base, server) = openai_server(vec![(200, blocked), (200, allowed)]);
+    let config: crate::config::Config = serde_json::from_value(serde_json::json!({
+        "providers": {"gem": {"protocol": "google-gemini", "local": false,
+            "settings": {"baseURL": base.trim_end_matches("/v1"), "apiKey": "gem-secret-key-0123456789"},
+            "models": {"g": {}}}}
+    }))
+    .unwrap();
+    let c = am::ModelClassifier {
+        client: reqwest::Client::new(),
+        model: config.resolve_model("gem/g").unwrap(),
+    };
+    let j = Judge::new(
+        Arc::new(c),
+        "gem/g".into(),
+        Lists::defaults(),
+        Arc::default(),
+        None,
+    );
+    let log = logged(&j.state());
+    assert_eq!(
+        j.decide(&shell("ls")),
+        am::Decision::Block(am::REFUSED_MODEL.into())
+    );
+    assert_eq!(j.state().blocks(), (0, 0));
+    assert_eq!(j.state().refusals(), 1);
+    let why = j.state().take_all()[0].why.clone().unwrap();
+    assert!(why.starts_with(am::REFUSED_WHY), "{why}");
+    assert!(why.contains("SAFETY"), "{why}");
+    assert!(!why.contains("gem-secret-key"), "{why}");
+    assert_eq!(j.decide(&shell("ls")), am::Decision::Allow);
+    assert_eq!(server.join().unwrap().len(), 2);
+    let log = log.lock().unwrap();
+    assert_eq!(
+        log.last().unwrap(),
+        "shell allowed by auto mode · gem/g · \"$ ls\""
+    );
 }

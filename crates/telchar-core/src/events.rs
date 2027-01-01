@@ -308,10 +308,6 @@ impl<A: Sink, B: Sink> Sink for Tee<A, B> {
         self.first.auto_notice(n);
         self.second.auto_notice(n);
     }
-    fn auto_allowed(&mut self, line: &str) {
-        self.first.auto_allowed(line);
-        self.second.auto_allowed(line);
-    }
     fn report(&mut self, heading: &str, text: &str) {
         self.first.report(heading, text);
         self.second.report(heading, text);
@@ -416,9 +412,6 @@ impl Sink for Borrowed<'_> {
     }
     fn auto_notice(&mut self, n: &crate::auto_mode::Notice) {
         self.0.auto_notice(n);
-    }
-    fn auto_allowed(&mut self, line: &str) {
-        self.0.auto_allowed(line);
     }
     fn report(&mut self, heading: &str, text: &str) {
         self.0.report(heading, text);
@@ -539,52 +532,6 @@ mod tests {
         assert_eq!(
             plain[2],
             "Why auto mode's check had no usable answer: no answer within 30 seconds"
-        );
-    }
-
-    /// #471: a call the classifier allowed reaches a sink that logs it
-    /// through a tee and a borrowed sink, and shows nothing on a phone or
-    /// in a terminal (the default).
-    #[test]
-    fn a_call_auto_mode_allowed_shows_nowhere_but_a_log() {
-        let out = Arc::new(Mutex::new(Vec::new()));
-        let o = out.clone();
-        let json = JsonEvents::new(SharedChildren::default(), move |v| {
-            o.lock().unwrap().push(v)
-        });
-        struct Log(Arc<Mutex<Vec<String>>>);
-        impl Sink for Log {
-            fn text(&mut self, _: &str) {}
-            fn notice(&mut self, m: &str) {
-                self.0.lock().unwrap().push(format!("notice: {m}"));
-            }
-            fn auto_allowed(&mut self, line: &str) {
-                self.0.lock().unwrap().push(line.into());
-            }
-        }
-        struct Plain(Arc<Mutex<Vec<String>>>);
-        impl Sink for Plain {
-            fn text(&mut self, _: &str) {}
-            fn notice(&mut self, m: &str) {
-                self.0.lock().unwrap().push(m.into());
-            }
-        }
-        let logged = Arc::new(Mutex::new(Vec::new()));
-        let plain = Arc::new(Mutex::new(Vec::new()));
-        let mut tee = Tee {
-            first: json,
-            second: Tee {
-                first: Log(logged.clone()),
-                second: Plain(plain.clone()),
-            },
-        };
-        let mut s = Borrowed(&mut tee);
-        s.auto_allowed("shell allowed by auto mode · fake/m · \"$ ls\"");
-        assert!(out.lock().unwrap().is_empty());
-        assert!(plain.lock().unwrap().is_empty());
-        assert_eq!(
-            *logged.lock().unwrap(),
-            vec!["shell allowed by auto mode · fake/m · \"$ ls\"".to_string()]
         );
     }
 

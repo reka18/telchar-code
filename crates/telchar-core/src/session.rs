@@ -127,15 +127,10 @@ pub trait Sink: Send {
     /// own, so a terminal's transcript says it.
     fn auto_notice(&mut self, n: &crate::auto_mode::Notice) {
         self.notice(&n.text);
-        if let Some(why) = &n.why {
-            self.notice(&crate::auto_mode::why_line(why));
+        if let Some(line) = crate::auto_mode::why_line_of(n) {
+            self.notice(&line);
         }
     }
-    /// A call auto mode's classifier allowed, as one line
-    /// ([`crate::auto_mode::allowed_line`]), for a headless agent's log
-    /// (#471). Terminals and phones show nothing for it. A subagent's
-    /// reach its parent's sink.
-    fn auto_allowed(&mut self, _line: &str) {}
     /// A background task's report Telchar records in the history (D109):
     /// `heading` is how views show it, `text` what the model gets. Views
     /// that only show it give the heading as a notice.
@@ -341,9 +336,6 @@ impl Sink for ChildSink<'_> {
     }
     fn auto_notice(&mut self, n: &crate::auto_mode::Notice) {
         self.parent.auto_notice(n);
-    }
-    fn auto_allowed(&mut self, line: &str) {
-        self.parent.auto_allowed(line);
     }
     fn waiting(&mut self, note: Option<&str>) {
         self.parent.waiting(note);
@@ -3475,11 +3467,8 @@ impl Session {
             return;
         };
         let state = j.state();
-        for n in state.take_notes() {
-            match n {
-                crate::auto_mode::Note::Notice(n) => sink.auto_notice(&n),
-                crate::auto_mode::Note::Allowed(line) => sink.auto_allowed(&line),
-            }
+        for n in state.take_all() {
+            sink.auto_notice(&n);
         }
         let usage = state.take_usage();
         let _ = self.count_side_call_for(j.spec().to_string(), usage);

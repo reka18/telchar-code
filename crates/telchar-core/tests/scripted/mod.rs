@@ -195,18 +195,12 @@ pub struct Seen {
     pub progress: Vec<(String, String)>,
     /// The waits' passing status, in order (D130).
     pub waits: Vec<Option<String>>,
-    /// The calls auto mode's classifier allowed, as a headless agent's
-    /// log gets them (#471).
-    pub allowed: Vec<String>,
 }
 
 pub struct Rec(pub Arc<Mutex<Seen>>);
 impl Sink for Rec {
     fn text(&mut self, d: &str) {
         self.0.lock().unwrap().text.push_str(d);
-    }
-    fn auto_allowed(&mut self, line: &str) {
-        self.0.lock().unwrap().allowed.push(line.into());
     }
     fn retry(&mut self, attempt: u32, error: &str, _: Duration) {
         self.0.lock().unwrap().retries.push((attempt, error.into()));
